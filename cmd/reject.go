@@ -62,7 +62,7 @@ func runReject(cmd *cobra.Command, args []string) error {
 			if firstErr == nil {
 				firstErr = err
 			}
-			fmt.Printf("❌ %s: %v\n", name, err)
+			fmt.Printf("❌ %s: %s\n", pending.DisplayText(name), pending.DisplayText(err.Error()))
 			continue
 		}
 		rejected++
@@ -83,7 +83,7 @@ func runReject(cmd *cobra.Command, args []string) error {
 				logger.Log(agent, agent, "pending_reject", info.Target, "", "human rejected", "pending")
 			}
 		}
-		fmt.Printf("❌ Rejected: %s\n", name)
+		fmt.Printf("❌ Rejected: %s\n", pending.DisplayText(name))
 	}
 	if bulk {
 		fmt.Printf("\n%d rejected\n", rejected)

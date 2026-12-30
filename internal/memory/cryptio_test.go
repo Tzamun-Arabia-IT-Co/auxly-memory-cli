@@ -3,6 +3,7 @@ package memory
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -649,5 +650,88 @@ func TestTempDecryptForOrganize_ConcurrentSentinelsDontClobber(t *testing.T) {
 	}
 	if _, serr := os.Stat(s.reencryptSentinelPath()); !os.IsNotExist(serr) {
 		t.Fatal("sentinel not cleared after both runs resolved")
+	}
+}
+
+func TestUpdateThen_WorkspaceFallbackRefusesEncryptedGlobalNote(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	s := &Store{Root: t.TempDir(), WorkspaceRoot: wsDir}
+	identity := testVaultIdentity(t)
+	seedCiphertext(t, s, "business.md", identity, "- top secret\n")
+
+	globalPath := filepath.Join(s.Root, "business.md")
+	rawBefore, err := os.ReadFile(globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	err = s.UpdateThen("business.md", "workspace", func(current string) (string, error) {
+		called = true
+		return current + "- leak\n", nil
+	}, nil)
+	if !errors.Is(err, ErrEncryptedNote) {
+		t.Fatalf("err = %v, want ErrEncryptedNote", err)
+	}
+	wantMsg := `business.md is encrypted, and a project copy would be saved unencrypted. Save it with scope "global" instead.`
+	if err.Error() != wantMsg {
+		t.Fatalf("err = %q, want %q", err.Error(), wantMsg)
+	}
+	if called {
+		t.Fatal("fn was called despite encrypted global fallback")
+	}
+	if _, serr := os.Stat(filepath.Join(wsDir, "business.md")); !os.IsNotExist(serr) {
+		t.Fatalf("workspace copy must not be created, stat err = %v", serr)
+	}
+	rawAfter, err := os.ReadFile(globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rawBefore, rawAfter) {
+		t.Fatal("global note changed after refused workspace update")
+	}
+}
+
+func TestUpdateThen_WorkspaceFallbackCopiesPlainGlobalPermAndKeepsExisting(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	s := &Store{Root: t.TempDir(), WorkspaceRoot: wsDir}
+
+	// Plain 0600 global note -> new workspace copy gets 0600.
+	globalPath := filepath.Join(s.Root, "inbox.md")
+	if err := os.WriteFile(globalPath, []byte("- private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateThen("inbox.md", "workspace", func(current string) (string, error) {
+		return current + "- ws addition\n", nil
+	}, nil); err != nil {
+		t.Fatalf("workspace fallback write failed: %v", err)
+	}
+	wsPath := filepath.Join(wsDir, "inbox.md")
+	info, err := os.Stat(wsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("workspace copy mode = %o, want 600", info.Mode().Perm())
+	}
+
+	// Existing workspace copy -> still written even if global note is encrypted.
+	identity := testVaultIdentity(t)
+	seedCiphertext(t, s, "business.md", identity, "- global secret\n")
+	existingWS := filepath.Join(wsDir, "business.md")
+	if err := os.WriteFile(existingWS, []byte("- existing ws\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateThen("business.md", "workspace", func(current string) (string, error) {
+		return current + "- updated ws\n", nil
+	}, nil); err != nil {
+		t.Fatalf("update existing workspace copy failed: %v", err)
+	}
+	got, err := os.ReadFile(existingWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "- existing ws\n- updated ws\n" {
+		t.Fatalf("existing workspace copy = %q, want updated text", got)
 	}
 }

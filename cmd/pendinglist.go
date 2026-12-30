@@ -33,7 +33,7 @@ var pendingCmd = &cobra.Command{
 		for _, e := range entries {
 			info, ierr := mgr.Info(e.Name)
 			if ierr != nil {
-				fmt.Fprintf(w, "%s\t?\t?\t?\t(unreadable: %v)\n", e.Name, ierr)
+				fmt.Fprintf(w, "%s\t?\t?\t?\t(unreadable: %s)\n", pending.DisplayText(e.Name), pending.DisplayText(ierr.Error()))
 				continue
 			}
 			agent := info.Agent
@@ -45,7 +45,7 @@ var pendingCmd = &cobra.Command{
 				created = e.ModTime
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t+%d/−%d\n",
-				e.Name, agent, info.Target, humanAge(time.Since(created)), info.Additions, info.Deletions)
+				pending.DisplayText(e.Name), pending.DisplayText(agent), pending.DisplayText(info.Target), humanAge(time.Since(created)), info.Additions, info.Deletions)
 		}
 		w.Flush()
 		fmt.Printf("\n%d pending — `auxly approve <name>` · `auxly approve --all` · `auxly reject --agent <x>`\n", len(entries))

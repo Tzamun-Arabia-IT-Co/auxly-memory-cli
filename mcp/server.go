@@ -1021,6 +1021,9 @@ func (s *Server) toolWriteScoped(file, diff, reason, provider, scope string) too
 		return toolResult{Content: []toolContent{{Type: "text", Text: s.withSyncFooter(msg.String())}}}
 	}
 	if err != nil {
+		if errors.Is(err, memory.ErrEncryptedNote) {
+			return toolResult{Content: []toolContent{{Type: "text", Text: err.Error()}}, IsError: true}
+		}
 		if errors.Is(err, memory.ErrReadFailed) {
 			// Fail closed: a non-NotExist error (e.g. an encrypted file whose
 			// key is unreachable) must NEVER be treated as an empty file —

@@ -114,3 +114,64 @@ func TestToolRecall_NotesExcludedEncryptedFiles(t *testing.T) {
 		t.Fatalf("note should point at the memory_read escape hatch: %q", out)
 	}
 }
+
+func TestToolWrite_EncryptedGlobalNoteWorkspaceScope_ErrorsWithoutSideEffects(t *testing.T) {
+	dir := t.TempDir()
+	wsDir := filepath.Join(t.TempDir(), "ws")
+
+	cfg := &trust.Config{Default: trust.LevelAuto, Providers: map[string]trust.ProviderConfig{}}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUXLY_PROVIDER", "claude")
+
+	identity, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUXLY_VAULT_KEY", identity.String())
+
+	ciphertext, err := vaultcrypt.Encrypt([]byte("- secret fact\n"), identity.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(dir, "business.md")
+	if err := os.WriteFile(targetPath, ciphertext, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewServer(dir)
+	s.store.WorkspaceRoot = wsDir
+	var buf bytes.Buffer
+	s.outWriter = &buf
+
+	res := s.toolWriteScoped("business.md", "+ - leaked fact\n", "test", "claude", "workspace")
+	if !res.IsError {
+		t.Fatalf("toolWriteScoped succeeded for encrypted global note in workspace scope, got: %s", resultText(res))
+	}
+	wantMsg := `business.md is encrypted, and a project copy would be saved unencrypted. Save it with scope "global" instead.`
+	if resultText(res) != wantMsg {
+		t.Fatalf("tool error = %q, want %q", resultText(res), wantMsg)
+	}
+	if _, serr := os.Stat(filepath.Join(wsDir, "business.md")); !os.IsNotExist(serr) {
+		t.Fatalf("workspace copy must not exist, stat err = %v", serr)
+	}
+	if list, _ := s.pendingMgr.List(); len(list) != 0 {
+		t.Fatalf("expected nothing pending, got %+v", list)
+	}
+	rawAfter, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ciphertext, rawAfter) {
+		t.Fatal("encrypted global note changed after refused workspace write")
+	}
+	if s.logger != nil {
+		tail, _ := s.logger.Tail(20)
+		for _, e := range tail {
+			if e.Action == "write" {
+				t.Fatalf("expected no write row in audit log, got %+v", e)
+			}
+		}
+	}
+}

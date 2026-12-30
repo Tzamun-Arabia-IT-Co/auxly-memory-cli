@@ -87,7 +87,7 @@ func runWrite(cmd *cobra.Command, args []string) error {
 		// Log audit entry
 		logger.Log(writeAgent, writeProvider, "write", writeFile, writeDiff, writeReason, level)
 
-		fmt.Printf("⏳ Change queued for approval: .pending/%s\n", pendingName)
+		fmt.Printf("⏳ Change queued for approval: .pending/%s\n", pending.DisplayText(pendingName))
 		fmt.Println("   Run 'auxly approve' to accept or 'auxly reject' to discard.")
 		return nil
 	}
@@ -163,14 +163,14 @@ func runWrite(cmd *cobra.Command, args []string) error {
 			if firstAgent == "" {
 				firstAgent = "another agent"
 			}
-			fmt.Printf("⚠ Not saved: %s changed the same fact in %s after you last read it.\n", firstAgent, writeFile)
+			fmt.Printf("⚠ Not saved: %s changed the same fact in %s after you last read it.\n", pending.DisplayText(firstAgent), pending.DisplayText(writeFile))
 			if len(conflict.First) > 0 {
 				fmt.Println("Current version:")
 				for _, l := range conflict.First {
-					fmt.Printf("  %s\n", l)
+					fmt.Printf("  %s\n", pending.DisplayText(l))
 				}
 			}
-			fmt.Printf("Both versions are waiting for the user: auxly approve %s. Do not send this edit again; read %s again before other changes to it.\n", pendingName, writeFile)
+			fmt.Printf("Both versions are waiting for the user: auxly approve %s. Do not send this edit again; read %s again before other changes to it.\n", pending.DisplayText(pendingName), pending.DisplayText(writeFile))
 			return nil
 		}
 	}

@@ -1687,7 +1687,7 @@ func (m dashboardModel) renderPendingInline(maxRows int) string {
 	for i := 0; i < n; i++ {
 		p := m.pendingFiles[i]
 		b.WriteString(fmt.Sprintf("\n  %-22s %s",
-			strings.TrimSuffix(p.Name, ".md"),
+			pending.DisplayText(strings.TrimSuffix(p.Name, ".md")),
 			dim.Render(humanizeAgo(time.Since(p.ModTime)))))
 	}
 	if len(m.pendingFiles) > maxRows {

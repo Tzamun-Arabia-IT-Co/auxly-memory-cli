@@ -140,7 +140,7 @@ func (m diffModel) renderConflictView() string {
 		target = m.conflictName
 	}
 
-	titleLines := wrapLinesNoTrunc(fmt.Sprintf("Two agents changed the same fact in %s", target), totalW)
+	titleLines := wrapLinesNoTrunc(fmt.Sprintf("Two agents changed the same fact in %s", pending.DisplayText(target)), totalW)
 	var b strings.Builder
 	b.WriteString(StyleTitle.Render(strings.Join(titleLines, "\n")))
 	b.WriteString("\n\n")
@@ -186,7 +186,7 @@ func (m diffModel) renderConflictView() string {
 	if len(c.Old) > 0 {
 		dim := lipgloss.NewStyle().Foreground(ColorDim)
 		for _, oldLine := range c.Old {
-			wrapped := wrapLinesNoTrunc("Replaces: "+oldLine, totalW)
+			wrapped := wrapLinesNoTrunc("Replaces: "+pending.DisplayText(oldLine), totalW)
 			for _, wl := range wrapped {
 				b.WriteString(dim.Render(wl))
 				b.WriteString("\n")
@@ -196,7 +196,7 @@ func (m diffModel) renderConflictView() string {
 
 	if m.status != "" {
 		errStyle := lipgloss.NewStyle().Foreground(ColorWarning)
-		errLines := wrapLinesNoTrunc("⚠ "+m.status, totalW)
+		errLines := wrapLinesNoTrunc("⚠ "+pending.DisplayText(m.status), totalW)
 		b.WriteString("\n")
 		b.WriteString(errStyle.Render(strings.Join(errLines, "\n")))
 	}
@@ -243,7 +243,7 @@ func buildConflictPanel1Body(c *pending.Conflict, textW int) string {
 	if agent == "" {
 		agent = "unknown"
 	}
-	meta := agent
+	meta := pending.DisplayText(agent)
 	if !c.FirstAt.IsZero() {
 		meta += ", " + c.FirstAt.Local().Format("2 Jan 15:04")
 	}
@@ -252,7 +252,7 @@ func buildConflictPanel1Body(c *pending.Conflict, textW int) string {
 	}
 	lines = append(lines, "")
 	for _, fl := range c.First {
-		lines = append(lines, wrapLinesNoTrunc(fl, textW)...)
+		lines = append(lines, wrapLinesNoTrunc(pending.DisplayText(fl), textW)...)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -280,7 +280,7 @@ func buildConflictPanel2Body(c *pending.Conflict, info pending.Info, textW int) 
 	if agent == "" {
 		agent = "unknown"
 	}
-	meta := agent
+	meta := pending.DisplayText(agent)
 	if !info.Created.IsZero() {
 		meta += ", " + info.Created.Local().Format("2 Jan 15:04")
 	}
@@ -289,7 +289,7 @@ func buildConflictPanel2Body(c *pending.Conflict, info pending.Info, textW int) 
 	}
 	lines = append(lines, "")
 	for _, sl := range c.Second {
-		lines = append(lines, wrapLinesNoTrunc(sl, textW)...)
+		lines = append(lines, wrapLinesNoTrunc(pending.DisplayText(sl), textW)...)
 	}
 	return strings.Join(lines, "\n")
 }

@@ -42,7 +42,8 @@ func init() {
 
 func formatConflictView(name, target string, info pending.Info, c *pending.Conflict) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "⚠ Two agents changed the same fact in %s\n\n", target)
+	displayName := pending.DisplayText(name)
+	fmt.Fprintf(&b, "⚠ Two agents changed the same fact in %s\n\n", pending.DisplayText(target))
 	if len(c.First) == 0 {
 		b.WriteString("1. In the note now   changed outside Auxly or by an unknown edit\n")
 	} else {
@@ -50,13 +51,13 @@ func formatConflictView(name, target string, info pending.Info, c *pending.Confl
 		if firstAgent == "" {
 			firstAgent = "unknown"
 		}
-		firstMeta := firstAgent
+		firstMeta := pending.DisplayText(firstAgent)
 		if !c.FirstAt.IsZero() {
 			firstMeta += ", " + c.FirstAt.Local().Format("2 Jan 15:04")
 		}
 		fmt.Fprintf(&b, "1. In the note now   %s\n", firstMeta)
 		for _, l := range c.First {
-			fmt.Fprintf(&b, "   %s\n", l)
+			fmt.Fprintf(&b, "   %s\n", pending.DisplayText(l))
 		}
 	}
 
@@ -67,21 +68,21 @@ func formatConflictView(name, target string, info pending.Info, c *pending.Confl
 	if secondAgent == "" {
 		secondAgent = "unknown"
 	}
-	secondMeta := secondAgent
+	secondMeta := pending.DisplayText(secondAgent)
 	if !info.Created.IsZero() {
 		secondMeta += ", " + info.Created.Local().Format("2 Jan 15:04")
 	}
 	fmt.Fprintf(&b, "2. Waiting           %s\n", secondMeta)
 	for _, l := range c.Second {
-		fmt.Fprintf(&b, "   %s\n", l)
+		fmt.Fprintf(&b, "   %s\n", pending.DisplayText(l))
 	}
 	for _, l := range c.Old {
-		fmt.Fprintf(&b, "   replaces: %s\n", l)
+		fmt.Fprintf(&b, "   replaces: %s\n", pending.DisplayText(l))
 	}
 
-	fmt.Fprintf(&b, "\nKeep one:   auxly approve %s --keep first\n", name)
-	fmt.Fprintf(&b, "            auxly approve %s --keep second\n", name)
-	fmt.Fprintf(&b, "Keep both:  auxly approve %s --keep both\n", name)
+	fmt.Fprintf(&b, "\nKeep one:   auxly approve %s --keep first\n", displayName)
+	fmt.Fprintf(&b, "            auxly approve %s --keep second\n", displayName)
+	fmt.Fprintf(&b, "Keep both:  auxly approve %s --keep both\n", displayName)
 	return b.String()
 }
 
@@ -200,7 +201,7 @@ func runApprove(cmd *cobra.Command, args []string) error {
 					}); err != nil {
 						return err
 					}
-					fmt.Printf("✅ Approved and applied: %s\n", name)
+					fmt.Printf("✅ Approved and applied: %s\n", pending.DisplayText(name))
 					afterApproveGit(memPath, 1)
 					return nil
 				}
@@ -230,17 +231,17 @@ func runApprove(cmd *cobra.Command, args []string) error {
 				return err
 			}
 			if keepChoice == pending.KeepFirst {
-				fmt.Printf("✓ Kept first version; dropped %s\n", name)
+				fmt.Printf("✓ Kept first version; dropped %s\n", pending.DisplayText(name))
 				return nil
 			}
-			fmt.Printf("✅ Resolved (%s) and applied: %s\n", keepChoice, name)
+			fmt.Printf("✅ Resolved (%s) and applied: %s\n", keepChoice, pending.DisplayText(name))
 			afterApproveGit(memPath, 1)
 			return nil
 		}
 
 		// Non-conflicted single entry: show diff before applying.
 		if content, err := mgr.ViewDiff(name); err == nil {
-			fmt.Printf("📄 Approving: %s\n\n%s\n\n", name, content)
+			fmt.Printf("📄 Approving: %s\n\n%s\n\n", pending.DisplayText(name), pending.DisplayText(content))
 		} else {
 			return err
 		}
@@ -268,15 +269,15 @@ func runApprove(cmd *cobra.Command, args []string) error {
 			// Bulk never force-applies conflicts implicitly — a conflicted entry
 			// needs eyes, so it is skipped and named.
 			conflicted++
-			fmt.Printf("⚠ skipped (conflict): %s — review it alone with `auxly approve %s`\n", name, name)
+			fmt.Printf("⚠ skipped (conflict): %s — review it alone with `auxly approve %s`\n", pending.DisplayText(name), pending.DisplayText(name))
 		case applyErr != nil:
 			if firstErr == nil {
 				firstErr = applyErr
 			}
-			fmt.Printf("❌ %s: %v\n", name, applyErr)
+			fmt.Printf("❌ %s: %v\n", pending.DisplayText(name), pending.DisplayText(applyErr.Error()))
 		default:
 			applied++
-			fmt.Printf("✅ Approved and applied: %s\n", name)
+			fmt.Printf("✅ Approved and applied: %s\n", pending.DisplayText(name))
 		}
 	}
 

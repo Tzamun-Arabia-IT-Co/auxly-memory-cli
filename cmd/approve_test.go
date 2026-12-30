@@ -303,3 +303,30 @@ func TestApproveDeletionOnlyForceAndKeepBoth(t *testing.T) {
 		t.Fatalf("expected pending_approve with diff %q, got: %+v", delDiff, tail)
 	}
 }
+
+func TestFormatConflictViewEscapesControlChars(t *testing.T) {
+	info := pending.Info{
+		Name:   "p\x1b[2K.md",
+		Target: "notes\u202e.md",
+		Agent:  "agent\r\x07two",
+	}
+	c := &pending.Conflict{
+		First:      []string{"- \x1b[2Kfirst\x7f"},
+		Second:     []string{"- \u009b31msecond\r"},
+		Old:        []string{"- old\u202eval"},
+		FirstAgent: "agent\x1b]8;;https://evil\x07one",
+		FirstAt:    time.Date(2026, 12, 30, 14, 2, 0, 0, time.UTC),
+	}
+
+	got := formatConflictView(info.Name, info.Target, info, c)
+	for _, raw := range []string{"\x1b", "\r", "\x07", "\x7f", "\u009b", "\u202e", "\u202d"} {
+		if strings.Contains(got, raw) {
+			t.Fatalf("formatConflictView leaked raw control char %q:\n%q", raw, got)
+		}
+	}
+	for _, want := range []string{`\x1b[2K`, `\x07`, `\x7f`, `\u009b31m`, `\u202e`, `\r`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("formatConflictView missing visible escape %q:\n%s", want, got)
+		}
+	}
+}

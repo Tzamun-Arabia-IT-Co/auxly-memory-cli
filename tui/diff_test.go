@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -322,4 +323,122 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+var sgrSeqRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func assertNoRawControlChars(t *testing.T, label, rendered string) {
+	t.Helper()
+	// Strip only lipgloss SGR color sequences so any leaked ESC [2K / OSC / CR /
+	// BEL / DEL / C1 / bidi override from user/agent content still fails.
+	cleaned := sgrSeqRE.ReplaceAllString(rendered, "")
+	for _, raw := range []string{"\x1b", "\r", "\x07", "\x7f", "\u009b", "\u202e", "\u202d"} {
+		if strings.Contains(cleaned, raw) {
+			t.Fatalf("%s leaked raw control char %q in output:\n%q", label, raw, cleaned)
+		}
+	}
+}
+
+func TestDiffViewsEscapeControlCharsAndKeepSecondSavesRaw(t *testing.T) {
+	oldProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(oldProfile)
+
+	dir := t.TempDir()
+	mgr := pending.NewManager(dir)
+	rawTarget := "notes\u202e.md"
+	rawFirst := "- \x1b[2Kfirst\x07"
+	rawSecond := "- \x1b]8;;https://evil.example\x07second\r\u009b31m\x7f"
+	rawOld := "- old\u202dvalue"
+	rawFirstAgent := "agent\x1b[2K1"
+	rawSecondAgent := "agent\r2"
+
+	// List view & open diff view.
+	listModel := newDiffModel(mgr, nil)
+	listModel.width = 80
+	listModel.files = []pending.PendingFile{{Name: "p\x1b[2K.md", ModTime: time.Now()}}
+	listModel.infos = []pending.Info{{Name: "p\x1b[2K.md", Agent: rawSecondAgent, Target: rawTarget}}
+	for _, w := range []int{80, 120} {
+		listModel.width = w
+		listView := listModel.View()
+		assertNoRawControlChars(t, "list view", listView)
+		if !strings.Contains(listView, `\x1b[2K`) {
+			t.Fatalf("list view at %d cols missing visible escape:\n%s", w, listView)
+		}
+
+		listModel.viewing = "---\ntarget: " + rawTarget + "\n---\n+" + rawSecond + "\n"
+		diffView := listModel.View()
+		assertNoRawControlChars(t, "open diff view", diffView)
+		if !strings.Contains(diffView, `\x1b]8;;`) || !strings.Contains(diffView, `\u202e`) {
+			t.Fatalf("open diff view at %d cols missing visible escapes:\n%s", w, diffView)
+		}
+		listModel.viewing = ""
+	}
+
+	// Verify formatApprovalDiff still styles '+' line after escaping.
+	styledAdd := formatApprovalDiff("+\x1b[2Kadded")
+	assertNoRawControlChars(t, "formatApprovalDiff", styledAdd)
+	wantAdd := lipgloss.NewStyle().Foreground(ColorSuccess).Render(`+\x1b[2Kadded`)
+	if styledAdd != wantAdd {
+		t.Fatalf("formatApprovalDiff styling broken:\ngot  %q\nwant %q", styledAdd, wantAdd)
+	}
+
+	// Conflict screen at 80 and 120 cols + keep second saves original raw bytes.
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("- base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conflictName, err := mgr.WriteConflict("notes.md", "- "+rawOld+"\n+ "+rawSecond+"\n", "claude", pending.Conflict{
+		First:      []string{rawFirst},
+		FirstAgent: "codex-mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := mgr.Info(conflictName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := mgr.Conflict(conflictName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cm := newDiffModel(mgr, nil)
+	cm.conflictName = conflictName
+	cm.conflictInfo = info
+	cm.conflictInfo.Target = rawTarget
+	cm.conflict = c
+	origFirstAgent, origSecondAgent := c.FirstAgent, c.SecondAgent
+	cm.conflict.FirstAgent = rawFirstAgent
+	cm.conflict.SecondAgent = rawSecondAgent
+	for _, w := range []int{80, 120} {
+		cm.width = w
+		view := cm.View()
+		assertNoRawControlChars(t, "conflict view", view)
+		for _, want := range []string{`agent\x1b[2K1`, `agent\r2`, `\x1b[2K`, `\x07`, `\x7f`, `\u009b31m`, `\u202d`, `\u202e`, `\r`} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("conflict view at %d cols missing visible escape %q:\n%s", w, want, view)
+			}
+		}
+	}
+
+	// Keep second (key "2") must still save the original unescaped bytes.
+	cm.conflictInfo = info
+	cm.conflict.FirstAgent = origFirstAgent
+	cm.conflict.SecondAgent = origSecondAgent
+	_, cmd := cm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	if cmd == nil {
+		t.Fatal("key '2' must dispatch resolve command")
+	}
+	res := cmd()
+	if rm, ok := res.(diffResolveMsg); !ok || rm.err != nil {
+		t.Fatalf("resolve failed: %#v", res)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "notes.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), rawSecond) {
+		t.Fatalf("keep second did not save original raw bytes: got %q, want substring %q", string(saved), rawSecond)
+	}
 }

@@ -224,6 +224,10 @@ func (s *Store) WriteScoped(filename string, content string, scope string) error
 // (for example, an encrypted file whose key is unreachable).
 var ErrReadFailed = errors.New("cannot read")
 
+// ErrEncryptedNote marks a workspace Update refused because falling back to
+// an encrypted global note would write a plaintext project copy.
+var ErrEncryptedNote = errors.New("is encrypted, and a project copy would be saved unencrypted. Save it with scope \"global\" instead.")
+
 // Update runs a read-modify-write on filename under a single vault lock so
 // concurrent writers cannot overwrite each other's edits. scope matches
 // WriteScoped: "global" reads and writes the global root (ignoring any
@@ -260,9 +264,10 @@ func (s *Store) UpdateThen(filename, scope string, fn func(current string) (stri
 	}
 
 	var (
-		readData  []byte
-		encrypted bool
-		rerr      error
+		readData     []byte
+		encrypted    bool
+		rerr         error
+		fallbackPerm os.FileMode
 	)
 	if isWorkspace {
 		// Workspace copies are never encrypted (v1 limit — see cryptio.go).
@@ -272,7 +277,16 @@ func (s *Store) UpdateThen(filename, scope string, fn func(current string) (stri
 			if gerr != nil {
 				return gerr
 			}
-			readData, _, rerr = s.readVaultFile(globalPath)
+			var globalEncrypted bool
+			readData, globalEncrypted, rerr = s.readVaultFile(globalPath)
+			if globalEncrypted {
+				return fmt.Errorf("%s %w", filename, ErrEncryptedNote)
+			}
+			if rerr == nil {
+				if info, serr := os.Stat(globalPath); serr == nil {
+					fallbackPerm = info.Mode().Perm()
+				}
+			}
 		}
 	} else {
 		readData, encrypted, rerr = s.readVaultFile(writePath)
@@ -308,7 +322,10 @@ func (s *Store) UpdateThen(filename, scope string, fn func(current string) (stri
 		return fmt.Errorf("cannot create directory: %w", err)
 	}
 
-	perm := FileWritePerm(writePath, filename, isWorkspace)
+	perm := fallbackPerm
+	if perm == 0 {
+		perm = FileWritePerm(writePath, filename, isWorkspace)
+	}
 	if err := s.writeVaultFile(writePath, []byte(next), perm, !isWorkspace && encrypted); err != nil {
 		return err
 	}

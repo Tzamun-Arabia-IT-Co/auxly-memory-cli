@@ -270,7 +270,7 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 					m.batchKind = "agent"
 					m.batchLabel = label
 					m.batchNames = names
-					m.status = fmt.Sprintf("approve %d pending from %s? y/n", len(names), label)
+					m.status = fmt.Sprintf("approve %d pending from %s? y/n", len(names), pending.DisplayText(label))
 				}
 			}
 		case "F":
@@ -281,7 +281,7 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 					m.batchKind = "file"
 					m.batchLabel = file
 					m.batchNames = names
-					m.status = fmt.Sprintf("approve %d pending for %s? y/n", len(names), file)
+					m.status = fmt.Sprintf("approve %d pending for %s? y/n", len(names), pending.DisplayText(file))
 				}
 			}
 		case "esc":
@@ -344,7 +344,7 @@ func (m diffModel) View() string {
 		if nameW < 8 {
 			nameW = 8
 		}
-		name := f.Name
+		name := pending.DisplayText(f.Name)
 		if visibleWidth(name) > nameW {
 			name = runewidth.Truncate(name, nameW, "…")
 		}
@@ -361,7 +361,7 @@ func (m diffModel) View() string {
 	}
 
 	if m.status != "" {
-		content += "\n" + lipgloss.NewStyle().Foreground(ColorWarning).Render("⚠ "+m.status) + "\n"
+		content += "\n" + lipgloss.NewStyle().Foreground(ColorWarning).Render("⚠ "+pending.DisplayText(m.status)) + "\n"
 	}
 
 	return fmt.Sprintf("%s\n\n%s", title, content)
@@ -383,7 +383,7 @@ func formatApprovalDiff(content string) string {
 	comment := lipgloss.NewStyle().Foreground(ColorDim)
 	frontmatter := lipgloss.NewStyle().Foreground(ColorDim)
 
-	lines := strings.Split(content, "\n")
+	lines := strings.Split(pending.DisplayText(content), "\n")
 	inFrontmatter, dashes := true, 0
 	for i, line := range lines {
 		if inFrontmatter {

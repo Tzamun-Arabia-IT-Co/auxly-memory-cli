@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/config"
+	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/pending"
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/update"
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/tui"
 	"github.com/spf13/cobra"
@@ -42,7 +43,8 @@ func Execute() {
 	err := rootCmd.Execute()
 	notifyUpdateAvailable()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		// Errors can quote agent-written names and text.
+		fmt.Fprintln(os.Stderr, pending.DisplayText(err.Error()))
 		os.Exit(1)
 	}
 }
