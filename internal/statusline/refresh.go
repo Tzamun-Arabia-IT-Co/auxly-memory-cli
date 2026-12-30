@@ -35,13 +35,34 @@ const (
 	// rapid prompts don't fork a pile of children. It must exceed a single provider
 	// fetchTimeout (10s) so the lock outlives the call it represents.
 	usageRefreshLockTTL = 20 * time.Second
+	// usageRefreshBackoff silences re-spawns after an attempt that FAILED to
+	// advance the provider's snapshot (e.g. a 429): the endpoint answering with
+	// errors means every retry is one more failing request against the user's
+	// account, so wait this long before trying again. An attempt that did
+	// advance the snapshot is a success and stays on the normal 3-minute
+	// usageRefreshAfter cadence instead.
+	usageRefreshBackoff = 10 * time.Minute
 )
 
 func usageRefreshLockPath() string { return filepath.Join(auxlyDir(), ".usage-refresh.lock") }
 
+func usageRefreshAttemptPath() string {
+	return filepath.Join(auxlyDir(), ".usage-refresh.attempt")
+}
+
 // spawnRefresh is a package seam so tests can observe the trigger decision without
 // actually exec'ing a child (which would hit the network).
 var spawnRefresh = spawnDetachedRefresh
+
+// refreshChildSpec is a seam so the fd-inheritance test can point the detached
+// spawn at a sleeping fake executable instead of re-exec'ing auxly itself.
+var refreshChildSpec = func() (exe string, args []string) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", nil
+	}
+	return exe, []string{"statusline", "--refresh-usage"}
+}
 
 // MaybeRefreshUsage kicks a background usage-cache refresh when Live Usage is
 // enabled and the cached snapshot for the provider this statusline shows (claude,
@@ -57,23 +78,71 @@ func MaybeRefreshUsage(provider string) {
 	if !config.LoadSettings().LiveUsage {
 		return // user hasn't opted into networked usage — stay local-first.
 	}
-	if !usageSnapshotStale(provider) {
+	rep, _ := loadUsageReport(provider)
+	if !snapshotStaleAt(rep.FetchedAt, time.Now()) {
 		return // snapshot is fresh enough; the render already shows it live.
+	}
+	if refreshInBackoff(time.Now(), rep.FetchedAt, lastRefreshAttempt()) {
+		return // a recent attempt already failed to advance this snapshot.
 	}
 	if !acquireRefreshLock() {
 		return // a refresh is already in flight / ran moments ago.
 	}
+	stampRefreshAttempt() // before the spawn: any successful fetch must then postdate the stamp.
 	spawnRefresh()
+}
+
+// snapshotStaleAt reports whether a snapshot fetched at fetchedAt is missing,
+// timestamp-less, or older than usageRefreshAfter as of now.
+func snapshotStaleAt(fetchedAt, now time.Time) bool {
+	return fetchedAt.IsZero() || now.Sub(fetchedAt) >= usageRefreshAfter
 }
 
 // usageSnapshotStale reports whether the cached snapshot for provider is missing,
 // timestamp-less, or older than usageRefreshAfter.
 func usageSnapshotStale(provider string) bool {
 	rep, ok := loadUsageReport(provider)
-	if !ok || rep.FetchedAt.IsZero() {
+	if !ok {
 		return true
 	}
-	return time.Since(rep.FetchedAt) >= usageRefreshAfter
+	return snapshotStaleAt(rep.FetchedAt, time.Now())
+}
+
+// refreshInBackoff reports whether a spawn attempt that failed to advance the
+// provider's snapshot still gates further attempts. An attempt stamped at
+// lastAttempt counts as failed for provider when its cached snapshot predates
+// the stamp (the child ran but FetchedAt didn't move — a 429) or is missing
+// entirely; the gate then holds until usageRefreshBackoff has passed. A
+// snapshot stamped at-or-after the attempt means it succeeded, so the normal
+// usageRefreshAfter cadence applies and this returns false. lastAttempt.IsZero
+// means no attempt was ever stamped.
+func refreshInBackoff(now, fetchedAt, lastAttempt time.Time) bool {
+	if lastAttempt.IsZero() {
+		return false
+	}
+	if !fetchedAt.IsZero() && !fetchedAt.Before(lastAttempt) {
+		return false // the attempt advanced this snapshot; success cadence.
+	}
+	return now.Sub(lastAttempt) < usageRefreshBackoff
+}
+
+// lastRefreshAttempt returns when a refresh was last ATTEMPTED (the mtime of the
+// attempt stamp written at spawn time), or the zero time if never.
+func lastRefreshAttempt() time.Time {
+	if fi, err := os.Stat(usageRefreshAttemptPath()); err == nil {
+		return fi.ModTime()
+	}
+	return time.Time{}
+}
+
+// stampRefreshAttempt records that a refresh child was just spawned, so a
+// failing endpoint can't be re-spawned against every render for the next
+// usageRefreshBackoff.
+func stampRefreshAttempt() {
+	p := usageRefreshAttemptPath()
+	if os.MkdirAll(filepath.Dir(p), 0o700) == nil {
+		_ = os.WriteFile(p, []byte("attempt\n"), 0o600)
+	}
 }
 
 // acquireRefreshLock returns true (and stamps the lock's mtime to now) when no
@@ -97,13 +166,14 @@ func acquireRefreshLock() bool {
 // corrupt the rendered statusline. Failures are intentionally ignored — a missed
 // refresh just means the line shows "⧗ as of …" until the next attempt.
 func spawnDetachedRefresh() {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
+	exe, args := refreshChildSpec()
+	if exe == "" {
 		return
 	}
-	c := exec.Command(exe, "statusline", "--refresh-usage")
+	c := exec.Command(exe, args...)
 	c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
 	c.SysProcAttr = detachSysProcAttr()
+	closeInheritedFDs() // foreign fds (wrapper-script pipes) must not leak into the child.
 	if c.Start() == nil && c.Process != nil {
 		_ = c.Process.Release() // don't reap; let it run independently of us.
 	}

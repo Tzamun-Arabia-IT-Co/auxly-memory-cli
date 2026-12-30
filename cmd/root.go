@@ -9,6 +9,7 @@ import (
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/update"
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/tui"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var cfgPath string
@@ -78,18 +79,35 @@ func notifyUpdateAvailable() {
 }
 
 func updateNoticeEligible() bool {
-	for _, a := range os.Args[1:] {
+	return updateNoticeEligibleFor(os.Args[1:], os.Stderr)
+}
+
+// updateNoticeEligibleFor reports whether the post-command update notice may run for
+// the given argv and stderr stream.
+//
+// It is false for:
+//   - machine/stream commands (mcp-server, connect-mcp) whose output must stay clean,
+//     and for `update`/`version` themselves;
+//   - the hot `statusline` path — it renders on EVERY prompt refresh, and the notice's
+//     version check can block for seconds on a network round-trip, so the statusline
+//     must never wait on it. Matching the bare word also covers its subcommands
+//     (`statusline install`, `statusline uninstall`);
+//   - any stream that is not an interactive terminal. term.IsTerminal (not a
+//     ModeCharDevice check) is the right test: /dev/null and pipes ARE character
+//     devices, so `auxly statusline --provider claude 2>/dev/null` used to look
+//     interactive and paid the network cost.
+func updateNoticeEligibleFor(args []string, stderr *os.File) bool {
+	for _, a := range args {
 		switch a {
 		case "mcp-server", "connect-mcp", "update", "version", "completion",
-			"--version", "-v", "host", "connect":
+			"--version", "-v", "host", "connect", "statusline":
 			return false
 		}
 	}
-	fi, err := os.Stderr.Stat()
-	if err != nil {
+	if stderr == nil {
 		return false
 	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(stderr.Fd()))
 }
 
 func init() {

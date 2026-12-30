@@ -45,6 +45,13 @@ const barWidth = 10
 // Private-Use glyphs, which Warp's output font does not bundle).
 const glyphFile = "📝"
 
+// SegmentMarker is the stable visible prefix of the Auxly segment — the brand on the
+// memory line that Render emits for it. Wrap mode compares against this marker (see
+// ContainsSegment) to detect an original command that ALREADY rendered the segment,
+// so the Auxly lines are never shown twice. Render and the check share this one const
+// so they cannot drift apart.
+const SegmentMarker = "💾 Auxly"
+
 // Provider identifies which agent's statusline we are rendering. It selects the
 // usage snapshot (line 4) and the per-agent quirks on lines 1–2 (Cursor sends
 // param_summary/max_mode/autorun and used_percentage; Gemini/Antigravity use
@@ -144,6 +151,14 @@ func Render(in Input, full bool, provider string) string {
 		lines[i] = truncateVisible(lines[i], width)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// ContainsSegment reports whether s already carries the Auxly segment — i.e. it was
+// produced by Render (or by anything else emitting SegmentMarker). ANSI SGR escapes
+// are stripped first so the marker is matched against the VISIBLE text rather than
+// the styled bytes.
+func ContainsSegment(s string) bool {
+	return strings.Contains(stripSGR(s), SegmentMarker)
 }
 
 // DetectProvider best-effort infers the agent from the payload shape. It is only the
@@ -296,7 +311,7 @@ func renderMemory(in Input, tx []string, width int) string {
 
 	// Brand + Auxly's own version, plus an "⬆ newer" hint when the cached update check
 	// (network-free) says a newer release exists. Pinned: the identity of this line.
-	brand := "💾 Auxly " + cDim + "v" + update.Current + cReset
+	brand := SegmentMarker + " " + cDim + "v" + update.Current + cReset
 	if latest, newer := update.Cached(); newer {
 		brand += " " + cAmber + "⬆ " + latest + cReset
 	}

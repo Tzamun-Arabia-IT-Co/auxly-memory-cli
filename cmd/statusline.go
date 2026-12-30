@@ -178,6 +178,11 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 	// faithfully re-running it REQUIRES a shell. This is trusted, self-authored local
 	// config — not runtime or network input — so `sh -c` is the correct mechanism.
 	if statuslineWrap {
+		// The original command may itself render the Auxly segment (a user script or
+		// another wrapper that calls `auxly statusline`). Appending the segment again
+		// then shows the Auxly lines twice, so we detect the already-rendered segment
+		// and skip the append.
+		segmentRendered := false
 		if orig := statusline.OriginalCommand(provider); orig != "" {
 			var oc *exec.Cmd
 			if runtime.GOOS == "windows" {
@@ -190,9 +195,12 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 			if out, err := oc.Output(); err == nil {
 				os.Stdout.Write(trimTrailingNewline(out))
 				fmt.Println()
+				segmentRendered = statusline.ContainsSegment(string(out))
 			}
 		}
-		fmt.Print(statusline.Render(in, false, provider))
+		if !segmentRendered {
+			fmt.Print(statusline.Render(in, false, provider))
+		}
 		statusline.MaybeRefreshUsage(provider)
 		return nil
 	}

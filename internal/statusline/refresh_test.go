@@ -118,3 +118,91 @@ func TestMaybeRefreshUsageGating(t *testing.T) {
 		t.Fatalf("fresh snapshot must not spawn; got %d", spawned)
 	}
 }
+
+// TestRefreshInBackoff exercises the pure decision function with fake clocks.
+func TestRefreshInBackoff(t *testing.T) {
+	base := time.Unix(1_800_000_000, 0)
+	stale := base.Add(-usageRefreshAfter - time.Second)
+	cases := []struct {
+		name                        string
+		now, fetchedAt, lastAttempt time.Time
+		want                        bool
+	}{
+		{"no attempt ever stamped → not gated", base, stale, time.Time{}, false},
+		{"attempt advanced the snapshot → success cadence", base, base, base, false},
+		{"snapshot newer than attempt → success cadence", base, base.Add(time.Second), base, false},
+		{"failed attempt inside the window → gated", base, stale, base.Add(-time.Minute), true},
+		{"failed attempt, backoff elapsed → not gated", base, stale, base.Add(-usageRefreshBackoff), false},
+		{"missing snapshot counts as not advanced → gated", base, time.Time{}, base.Add(-time.Minute), true},
+		{"missing snapshot, no stamp → not gated", base, time.Time{}, time.Time{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := refreshInBackoff(tc.now, tc.fetchedAt, tc.lastAttempt); got != tc.want {
+				t.Fatalf("refreshInBackoff(%v, %v, %v) = %v, want %v", tc.now, tc.fetchedAt, tc.lastAttempt, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestMaybeRefreshUsageBackoff drives the full gate: a failed attempt (snapshot
+// did not advance) must stop re-spawns until the backoff passes; a successful
+// one (snapshot advanced past the stamp) returns to the normal cadence.
+func TestMaybeRefreshUsageBackoff(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	var spawned int
+	orig := spawnRefresh
+	spawnRefresh = func() { spawned++ }
+	t.Cleanup(func() { spawnRefresh = orig })
+	writeLiveUsageSetting(t, home, true)
+	stale := func() { writeUsageCache(t, home, time.Now().Add(-usageRefreshAfter-time.Second)) }
+
+	// First render with a stale snapshot → spawns and stamps the attempt.
+	stale()
+	MaybeRefreshUsage("claude")
+	if spawned != 1 {
+		t.Fatalf("expected spawn on first stale render; got %d", spawned)
+	}
+	if _, err := os.Stat(usageRefreshAttemptPath()); err != nil {
+		t.Fatalf("spawn must stamp an attempt: %v", err)
+	}
+
+	// The child 429'd (snapshot still stale). Even with the debounce lock free,
+	// the backoff gate must block the next render.
+	unlock := time.Now().Add(-usageRefreshLockTTL - time.Second)
+	stale()
+	if err := os.Chtimes(usageRefreshLockPath(), unlock, unlock); err != nil {
+		t.Fatal(err)
+	}
+	MaybeRefreshUsage("claude")
+	if spawned != 1 {
+		t.Fatalf("failed attempt must back off; spawned %d times", spawned)
+	}
+
+	// Backoff elapsed → spawns again (and re-stamps).
+	older := time.Now().Add(-usageRefreshBackoff - time.Second)
+	if err := os.Chtimes(usageRefreshAttemptPath(), older, older); err != nil {
+		t.Fatal(err)
+	}
+	MaybeRefreshUsage("claude")
+	if spawned != 2 {
+		t.Fatalf("spawn must resume after the backoff passes; got %d", spawned)
+	}
+
+	// A SUCCESSFUL attempt (snapshot advanced past the stamp) escapes the backoff:
+	// attempt 4m ago, snapshot fetched after it but now stale again → the normal
+	// 3-minute cadence applies, no 10-minute wait.
+	if err := os.Chtimes(usageRefreshAttemptPath(), time.Now().Add(-4*time.Minute), time.Now().Add(-4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(usageRefreshLockPath(), unlock, unlock); err != nil {
+		t.Fatal(err)
+	}
+	stale()
+	MaybeRefreshUsage("claude")
+	if spawned != 3 {
+		t.Fatalf("successful attempt must escape the backoff; got %d", spawned)
+	}
+}
