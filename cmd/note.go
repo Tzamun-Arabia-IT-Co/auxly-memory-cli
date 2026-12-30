@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -73,25 +72,18 @@ func runNote(cmd *cobra.Command, args []string) error {
 }
 
 // appendInboxEntry appends entry to inbox.md through the encryption-aware
-// vault path: an encrypted inbox stays encrypted, a missing one is created
-// plaintext with the header.
+// vault path under a single lock: an encrypted inbox stays encrypted, a
+// missing one is created plaintext (0600) with the header.
 func appendInboxEntry(store *memory.Store, memPath, entry string) error {
-	path := filepath.Join(memPath, inboxFile)
-	data, encrypted, err := store.ReadVaultFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		data, encrypted, err = []byte("# Inbox\n"), false, nil
-	}
-	if err != nil {
-		return err
-	}
-
-	content := string(data)
-	if content != "" && !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	content += entry
-
-	return store.WriteVaultFile(path, []byte(content), 0o600, encrypted)
+	return store.Update(inboxFile, "global", func(content string) (string, error) {
+		if content == "" {
+			content = "# Inbox\n"
+		}
+		if !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		return content + entry, nil
+	})
 }
 
 // formatInboxEntry renders one timestamped bullet; extra lines are indented

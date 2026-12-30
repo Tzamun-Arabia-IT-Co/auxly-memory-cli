@@ -51,6 +51,16 @@ func (m *Manager) MemoryRoot() string {
 	return m.memoryRoot
 }
 
+// pendingPath resolves a pending entry filename inside m.pendingDir, refusing
+// names that could escape the queue directory (empty, ".", "..", absolute, or
+// containing "/", "\", or a NUL byte).
+func (m *Manager) pendingPath(name string) (string, error) {
+	if name == "" || name == "." || name == ".." || filepath.IsAbs(name) || strings.ContainsAny(name, `/\`+"\x00") {
+		return "", fmt.Errorf("invalid pending name %q", name)
+	}
+	return filepath.Join(m.pendingDir, name), nil
+}
+
 // List returns all files in .pending/. It never mutates the queue — the TTL
 // sweep is a separate, explicitly-invoked, vault-locked operation
 // (SweepExpired), because List is polled every second by the TUI and a sweep
@@ -132,16 +142,18 @@ func (m *Manager) Write(targetFile, content string) (string, error) {
 // The filename carries a timestamp plus a random suffix so two agents queueing
 // the same target in the same millisecond can never collide.
 func (m *Manager) WriteFrom(targetFile, content, agent string) (string, error) {
+	return m.writePending(targetFile, content, agent, "")
+}
+
+func (m *Manager) writePending(targetFile, content, agent, extraHeader string) (string, error) {
 	// The target name is caller/agent-controlled and gets interpolated into the
 	// frontmatter. An embedded newline could inject extra `key: value` lines
 	// (e.g. a decoy empty `basehash:`) that defeat conflict detection — reject
 	// control characters outright. Path traversal is separately caught by
 	// ResolveSafe at approve time. The agent string rides the same frontmatter,
 	// so it gets the same gate.
-	for _, r := range targetFile + agent {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("invalid target filename: contains control character")
-		}
+	if hasControlChar(targetFile + agent) {
+		return "", fmt.Errorf("invalid target filename: contains control character")
 	}
 	if err := ValidTargetFile(targetFile); err != nil {
 		return "", err
@@ -192,6 +204,7 @@ func (m *Manager) WriteFrom(targetFile, content, agent string) (string, error) {
 	if agent != "" {
 		header += fmt.Sprintf("agent: %s\n", agent)
 	}
+	header += extraHeader
 	header += "---\n\n"
 	if err := memory.AtomicWriteFile(pendingPath, []byte(header+content), 0600); err != nil {
 		os.Remove(pendingPath)
@@ -233,15 +246,32 @@ func randHex4() string {
 // with ErrConflict when the target changed underneath the pending in a way this
 // change overlaps — use ForceApprove (CLI: `auxly approve --force`) to apply anyway.
 func (m *Manager) Approve(pendingName string) error {
-	return m.approve(pendingName, false)
+	return m.approve(pendingName, false, nil)
+}
+
+// ApproveThen is Approve with an optional callback invoked after the target
+// file is written while the vault lock is still held, receiving the applied diff.
+func (m *Manager) ApproveThen(pendingName string, saved func(appliedDiff string)) error {
+	return m.approve(pendingName, false, saved)
 }
 
 // ForceApprove applies a pending change even if it conflicts with newer edits.
 func (m *Manager) ForceApprove(pendingName string) error {
-	return m.approve(pendingName, true)
+	return m.approve(pendingName, true, nil)
 }
 
-func (m *Manager) approve(pendingName string, force bool) error {
+// ForceApproveThen is ForceApprove with an optional callback invoked after the
+// target file is written while the vault lock is still held, receiving the applied diff.
+func (m *Manager) ForceApproveThen(pendingName string, saved func(appliedDiff string)) error {
+	return m.approve(pendingName, true, saved)
+}
+
+func (m *Manager) approve(pendingName string, force bool, saved func(appliedDiff string)) error {
+	pendingPath, err := m.pendingPath(pendingName)
+	if err != nil {
+		return err
+	}
+
 	// MAJOR 7: resolve/cache the vault identity/recipient BEFORE the lock —
 	// resolution can exec `security` on macOS (10s), and doing that while
 	// holding the vault lock would starve every other writer. No-op if the
@@ -260,7 +290,6 @@ func (m *Manager) approve(pendingName string, force bool) error {
 	}
 	defer unlock()
 
-	pendingPath := filepath.Join(m.pendingDir, pendingName)
 	data, err := os.ReadFile(pendingPath)
 	if err != nil {
 		return fmt.Errorf("pending file not found: %s", pendingName)
@@ -307,6 +336,9 @@ func (m *Manager) approve(pendingName string, force bool) error {
 	// Pure additions and edits whose deletion targets are still intact merge
 	// safely and proceed. Legacy pendings without basehash skip the check.
 	if !force {
+		if extractField(string(data), "conflict_first") != "" {
+			return fmt.Errorf("%w: %s has a held conflict — run `auxly approve %s` to review both versions", ErrConflict, target, pendingName)
+		}
 		if baseHash := extractField(string(data), "basehash"); baseHash != "" {
 			sum := sha256.Sum256([]byte(existingContent))
 			if hex.EncodeToString(sum[:]) != baseHash && diffOverlaps(existingContent, diffContent) {
@@ -319,9 +351,14 @@ func (m *Manager) approve(pendingName string, force bool) error {
 	mergedContent := ApplyDiff(existingContent, diffContent)
 
 	// Re-encrypt on write iff the target was encrypted on the read above —
-	// an encrypted target must come back out encrypted.
-	if err := store.WriteVaultFile(targetPath, []byte(mergedContent), 0644, targetEncrypted); err != nil {
+	// an encrypted target must come back out encrypted. Preserve existing file
+	// permissions (0600 for new inbox.md/tasks.md, 0644 for other new files).
+	perm := memory.FileWritePerm(targetPath, target, false)
+	if err := store.WriteVaultFile(targetPath, []byte(mergedContent), perm, targetEncrypted); err != nil {
 		return fmt.Errorf("failed to write to %s: %w", target, err)
+	}
+	if saved != nil {
+		saved(strings.TrimLeft(diffContent, "\r\n"))
 	}
 	// unified_memory.md is now compiled lazily on read (mtime check in
 	// Store.View) — no eager recompile per approve.
@@ -447,13 +484,17 @@ func ApplyDiff(existing, diff string) string {
 // Reject deletes a pending file. Takes the vault lock so a rejection can never
 // race an in-flight Approve of the same entry (approve reads under the lock).
 func (m *Manager) Reject(pendingName string) error {
+	pendingPath, err := m.pendingPath(pendingName)
+	if err != nil {
+		return err
+	}
+
 	unlock, err := memory.LockVault(m.memoryRoot)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	pendingPath := filepath.Join(m.pendingDir, pendingName)
 	if _, err := os.Stat(pendingPath); os.IsNotExist(err) {
 		return fmt.Errorf("pending file not found: %s", pendingName)
 	}
@@ -462,7 +503,10 @@ func (m *Manager) Reject(pendingName string) error {
 
 // ViewDiff reads and returns the content of a pending file.
 func (m *Manager) ViewDiff(pendingName string) (string, error) {
-	pendingPath := filepath.Join(m.pendingDir, pendingName)
+	pendingPath, err := m.pendingPath(pendingName)
+	if err != nil {
+		return "", err
+	}
 	data, err := os.ReadFile(pendingPath)
 	if err != nil {
 		return "", fmt.Errorf("pending file not found: %s", pendingName)

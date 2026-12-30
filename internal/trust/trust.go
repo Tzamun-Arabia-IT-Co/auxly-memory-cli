@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -67,12 +68,33 @@ func (c *Config) Save(memoryRoot string) error {
 	return os.WriteFile(path, data, 0600)
 }
 
-// GetTrustLevel returns the trust level for a given provider.
+// ValidLevel reports whether level (after trimming whitespace) is one of the
+// three valid trust levels, and returns the trimmed value.
+func ValidLevel(level string) (string, bool) {
+	trimmed := strings.TrimSpace(level)
+	switch trimmed {
+	case LevelAuto, LevelRequireApproval, LevelReadOnly:
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeLevel(level string) string {
+	if v, ok := ValidLevel(level); ok {
+		return v
+	}
+	return LevelRequireApproval
+}
+
+// GetTrustLevel returns the trust level for a given provider. Any missing or
+// invalid level (on the provider entry or default) fails safe to
+// require_approval.
 func (c *Config) GetTrustLevel(provider string) string {
 	if p, ok := c.Providers[provider]; ok {
-		return p.TrustLevel
+		return normalizeLevel(p.TrustLevel)
 	}
-	return c.Default
+	return normalizeLevel(c.Default)
 }
 
 // SetTrustLevel updates the trust level for a provider.

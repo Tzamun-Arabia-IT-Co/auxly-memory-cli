@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/memory"
+	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/safepath"
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -24,9 +26,12 @@ type viewerModel struct {
 
 	editable bool           // is this a taxonomy memory file?
 	editing  bool           // edit mode active?
+	editBase string         // global file text as loaded when editing began (or last warned)
 	ta       textarea.Model // editor (only used while editing)
 	status   string         // transient status line (Saved / cancelled / error)
 }
+
+var errEditConflict = errors.New("file changed while editing")
 
 func newViewerModel(store *memory.Store) viewerModel {
 	return viewerModel{store: store, height: 18, width: 80}
@@ -59,6 +64,7 @@ func (m viewerModel) load(filename, content string, editable bool) viewerModel {
 	m.content = content
 	m.editable = editable
 	m.editing = false
+	m.editBase = ""
 	m.status = ""
 	m.scrollY = 0
 	m.rewrap()
@@ -96,16 +102,41 @@ func (m viewerModel) downloadFile() viewerModel {
 }
 
 func (m viewerModel) enterEdit() viewerModel {
+	base := m.content
+	if m.store != nil {
+		// Read the exact global file that saving will write (not a workspace
+		// override) without taking the vault lock (saves are atomic). Fill the
+		// editor and editBase from the same snapshot so ctrl+s never overwrites
+		// a newer edit silently.
+		targetPath, err := safepath.ResolveSafe(m.store.Root, m.filename)
+		if err != nil {
+			m.status = "✗ Cannot read " + m.filename + ": " + err.Error()
+			return m
+		}
+		data, _, rerr := m.store.ReadVaultFile(targetPath)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				m.status = "✗ Cannot read " + m.filename + ": " + rerr.Error()
+				return m
+			}
+			base = ""
+		} else {
+			base = string(data)
+		}
+	}
+	m.content = base
+	m.rewrap()
 	ta := textarea.New()
 	ta.ShowLineNumbers = true
 	ta.CharLimit = 0 // unlimited — memory files routinely exceed the 400-char default
 	ta.Prompt = "│ "
-	ta.SetValue(m.content)
+	ta.SetValue(base)
 	ta.SetWidth(m.boxWidth())
 	ta.SetHeight(m.height)
 	ta.Focus()
 	m.ta = ta
 	m.editing = true
+	m.editBase = base
 	m.status = ""
 	return m
 }
@@ -117,17 +148,32 @@ func (m viewerModel) Update(msg tea.Msg) (viewerModel, tea.Cmd) {
 			switch msg.String() {
 			case "ctrl+s":
 				content := m.ta.Value()
-				if err := m.store.Write(m.filename, content); err != nil {
+				var conflictCurrent string
+				err := m.store.Update(m.filename, "global", func(current string) (string, error) {
+					if current != m.editBase {
+						conflictCurrent = current
+						return "", errEditConflict
+					}
+					return content, nil
+				})
+				if errors.Is(err, errEditConflict) {
+					m.editBase = conflictCurrent
+					m.status = fmt.Sprintf("⚠ %s changed while you were editing. Press ctrl+s again to replace it, esc to cancel", m.filename)
+					return m, nil
+				}
+				if err != nil {
 					m.status = "✗ Save failed: " + err.Error()
 					return m, nil
 				}
 				m.content = content
 				m.editing = false
+				m.editBase = ""
 				m.rewrap()
 				m.status = "✓ Saved " + m.filename
 				return m, nil
 			case "esc":
 				m.editing = false
+				m.editBase = ""
 				m.status = "Edit cancelled — no changes saved"
 				return m, nil
 			}
@@ -255,6 +301,9 @@ func (m viewerModel) editView() string {
 		Width(m.boxWidth()).
 		Render(m.ta.View())
 
-	hint := StyleFooter.Render("Ctrl+S: save • Esc: cancel (discard) • arrows/PgUp/PgDn: move cursor")
-	return fmt.Sprintf("%s\n\n%s\n\n%s", title, editorBox, hint)
+	hint := "Ctrl+S: save • Esc: cancel (discard) • arrows/PgUp/PgDn: move cursor"
+	if m.status != "" {
+		hint += "  " + lipgloss.NewStyle().Foreground(ColorWarning).Render(m.status)
+	}
+	return fmt.Sprintf("%s\n\n%s\n\n%s", title, editorBox, StyleFooter.Render(hint))
 }

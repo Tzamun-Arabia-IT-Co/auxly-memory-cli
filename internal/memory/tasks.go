@@ -86,19 +86,16 @@ func (s *Store) AddTask(text, by string, now time.Time) (Task, error) {
 		line += " by " + by
 	}
 
-	content, encrypted, err := s.readTasksRaw()
+	err := s.Update(TasksFile, "global", func(content string) (string, error) {
+		if strings.TrimSpace(content) == "" {
+			content = "# Tasks\n"
+		}
+		if !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		return content + line + "\n", nil
+	})
 	if err != nil {
-		return Task{}, err
-	}
-	if strings.TrimSpace(content) == "" {
-		content = "# Tasks\n"
-	}
-	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	content += line + "\n"
-
-	if err := s.writeTasksContent(content, encrypted); err != nil {
 		return Task{}, err
 	}
 	return Task{Text: text, By: by, Added: now.Format(tasksDateFmt)}, nil
@@ -108,15 +105,16 @@ func (s *Store) AddTask(text, by string, now time.Time) (Task, error) {
 // a 1-based index into the OPEN tasks (as ListOpenTasks orders them) or a
 // case-insensitive substring that uniquely identifies one open task.
 func (s *Store) CompleteTask(match string, now time.Time) (Task, error) {
-	content, encrypted, err := s.readTasksRaw()
+	var done Task
+	err := s.Update(TasksFile, "global", func(content string) (string, error) {
+		newContent, d, cerr := completeTaskInContent(content, match, now)
+		if cerr != nil {
+			return "", cerr
+		}
+		done = d
+		return newContent, nil
+	})
 	if err != nil {
-		return Task{}, err
-	}
-	newContent, done, err := completeTaskInContent(content, match, now)
-	if err != nil {
-		return Task{}, err
-	}
-	if err := s.writeTasksContent(newContent, encrypted); err != nil {
 		return Task{}, err
 	}
 	return done, nil
@@ -229,8 +227,4 @@ func (s *Store) readTasksRaw() (content string, encrypted bool, err error) {
 func (s *Store) readTasksContent() (string, error) {
 	c, _, err := s.readTasksRaw()
 	return c, err
-}
-
-func (s *Store) writeTasksContent(content string, encrypted bool) error {
-	return s.writeVaultFile(s.tasksPath(), []byte(content), 0o600, encrypted)
 }

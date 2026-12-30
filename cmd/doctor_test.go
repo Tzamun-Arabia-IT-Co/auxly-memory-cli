@@ -130,3 +130,27 @@ func TestDoctorReport_HealsInterruptedOrganize(t *testing.T) {
 		t.Fatalf("second doctor run should report nothing to heal:\n%s", out2)
 	}
 }
+
+func TestDoctorReport_InvalidTrustLevelsWarn(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, ".initialized"), []byte("1"), 0644)
+	os.WriteFile(filepath.Join(dir, "identity.md"), []byte("- name wael\n"), 0644)
+	trustYAML := "default: \"bad_default\"\nproviders:\n  claude:\n    trust_level: auto\n  codex:\n    trust_level: auot\n  gemini: {}\n"
+	if err := os.WriteFile(filepath.Join(dir, "trust.yaml"), []byte(trustYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out := doctorReport(dir, false)
+	for _, want := range []string{
+		`⚠ trust: default level "bad_default" is missing or invalid — treated as require_approval (valid: auto, require_approval, read_only)`,
+		`⚠ trust: provider "codex" level "auot" is missing or invalid — treated as require_approval (valid: auto, require_approval, read_only)`,
+		`⚠ trust: provider "gemini" level "" is missing or invalid — treated as require_approval (valid: auto, require_approval, read_only)`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor output missing warning %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `provider "claude"`) {
+		t.Fatalf("valid provider claude must not produce a warning:\n%s", out)
+	}
+}

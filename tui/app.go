@@ -231,6 +231,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		if m.screen == screenDiff && m.diff.capturesInput() {
+			switch msg.String() {
+			case "q", "ctrl+c", "pgup", "pgdown", "ctrl+u", "ctrl+d", "home", "end":
+				// Fall through to the global quit / viewport scrolling cases.
+			case "up", "k":
+				if m.usesViewport() && m.vpReady {
+					m.contentVP.ScrollUp(1)
+					m.relayout()
+				}
+				return m, nil
+			case "down", "j":
+				if m.usesViewport() && m.vpReady {
+					m.contentVP.ScrollDown(1)
+					m.relayout()
+				}
+				return m, nil
+			default:
+				wasConflict := m.diff.capturesInput()
+				var cmd tea.Cmd
+				m.diff, cmd = m.diff.Update(msg)
+				if m.diff.capturesInput() != wasConflict && m.vpReady {
+					m.contentVP.GotoTop()
+				}
+				m.relayout()
+				return m, cmd
+			}
+		}
+
 		// The Customizations confirm dialog / sync sub-panel own the keyboard (y/n/esc,
 		// ↑/↓, space) so digits and tab don't switch screens out from under them. This
 		// path early-returns, so refresh the viewport too — otherwise the page (rendered
@@ -324,7 +352,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// these keys.
 			if m.usesViewport() && m.vpReady && !m.inModalSubmode() {
 				var vcmd tea.Cmd
-				m.contentVP, vcmd = m.contentVP.Update(msg)
+				switch msg.String() {
+				case "home":
+					m.contentVP.GotoTop()
+				case "end":
+					m.contentVP.GotoBottom()
+				default:
+					m.contentVP, vcmd = m.contentVP.Update(msg)
+				}
 				m.relayout()
 				return m, vcmd
 			}
@@ -406,7 +441,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screenBrowser:
 		m.browser, cmd = m.browser.Update(msg)
 	case screenDiff:
+		wasConflict := m.diff.capturesInput()
 		m.diff, cmd = m.diff.Update(msg)
+		if m.diff.capturesInput() != wasConflict && m.vpReady {
+			m.contentVP.GotoTop()
+		}
 	case screenAnalytics:
 		m.analytics, cmd = m.analytics.Update(msg)
 	case screenSettings:
@@ -1155,12 +1194,14 @@ func (m model) rawFooter() string {
 		}
 	case screenDiff:
 		switch {
+		case m.diff.conflict != nil:
+			footerText = "1: Keep first • 2: Keep second • 3: Keep both • Esc: Back • q: Quit"
 		case m.diff.batchKind != "":
 			footerText = "y: Confirm • n/Esc: Cancel"
 		case m.diff.viewing != "":
 			footerText = "a: Approve • r: Reject • Esc: Back to queue • q: Quit"
 		default:
-			footerText = "j/k: Navigate queue • Enter: View diff • a: Approve • r: Reject • A: Approve by agent • F: Approve by file • Tab/[ ]: tabs • q: Quit"
+			footerText = "j/k: Navigate • Enter: View diff/conflict • a: Approve/compare • r: Reject • A: By agent • F: By file • Tab/[ ]: tabs • q: Quit"
 		}
 	case screenAnalytics:
 		footerText = "Tab/Shift+Tab or [ / ]: Switch tabs • q: Quit"

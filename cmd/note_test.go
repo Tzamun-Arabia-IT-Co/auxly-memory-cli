@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -149,5 +151,52 @@ func TestRunNote_VaultMissing(t *testing.T) {
 	err := runNote(nil, []string{"hello"})
 	if err == nil || !strings.Contains(err.Error(), "vault not found") {
 		t.Fatalf("want vault-not-found error, got %v", err)
+	}
+}
+
+func TestAppendInboxEntry_ConcurrentTwoStores(t *testing.T) {
+	dir := t.TempDir()
+	s1 := &memory.Store{Root: dir}
+	s2 := &memory.Store{Root: dir}
+
+	const perStore = 20
+	var wg sync.WaitGroup
+	for _, pair := range []struct {
+		store *memory.Store
+		tag   string
+	}{{s1, "s1"}, {s2, "s2"}} {
+		for i := 0; i < perStore; i++ {
+			wg.Add(1)
+			entry := fmt.Sprintf("- [2026-07-06 14:32] note-%s-%02d\n", pair.tag, i)
+			st := pair.store
+			go func() {
+				defer wg.Done()
+				if err := appendInboxEntry(st, dir, entry); err != nil {
+					t.Errorf("appendInboxEntry(%s): %v", entry, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	info, err := os.Stat(filepath.Join(dir, inboxFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("inbox.md perm = %o, want 0600", perm)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, inboxFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, tag := range []string{"s1", "s2"} {
+		for i := 0; i < perStore; i++ {
+			want := fmt.Sprintf("- [2026-07-06 14:32] note-%s-%02d\n", tag, i)
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing inbox entry %q", want)
+			}
+		}
 	}
 }

@@ -1,10 +1,14 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/trust"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -204,5 +208,89 @@ func TestExplicitReadCountsAsUse_StaleFacts(t *testing.T) {
 	}
 	if recalls, err := s.logger.LastRecallByLine("unified_memory.md"); err != nil || len(recalls) > 0 {
 		t.Fatalf("reading unified_memory.md recorded recall events: %v (count=%d)", err, len(recalls))
+	}
+}
+
+func TestToolWriteScoped_ConcurrentTwoServers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &trust.Config{Default: trust.LevelAuto, Providers: map[string]trust.ProviderConfig{}}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUXLY_PROVIDER", "claude")
+	t.Setenv("AUXLY_SUPERSEDE", "off")
+
+	s1 := NewServer(dir)
+	s1.store.WorkspaceRoot = ""
+	s2 := NewServer(dir)
+	s2.store.WorkspaceRoot = ""
+
+	const perServer = 20
+	var wg sync.WaitGroup
+	for _, pair := range []struct {
+		srv *Server
+		tag string
+	}{{s1, "s1"}, {s2, "s2"}} {
+		for i := 0; i < perServer; i++ {
+			wg.Add(1)
+			fact := fmt.Sprintf("- fact-%s-%02d", pair.tag, i)
+			srv := pair.srv
+			go func() {
+				defer wg.Done()
+				res := srv.toolWriteScoped("preferences.md", "+"+fact+"\n", "concurrent test", "claude", "global")
+				if res.IsError {
+					t.Errorf("toolWriteScoped(%s) error: %s", fact, resultText(res))
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(filepath.Join(dir, "preferences.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, tag := range []string{"s1", "s2"} {
+		for i := 0; i < perServer; i++ {
+			want := fmt.Sprintf("- fact-%s-%02d", tag, i)
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing fact %q in preferences.md", want)
+			}
+		}
+	}
+}
+
+func TestToolWriteScoped_GlobalWithWorkspaceOverride(t *testing.T) {
+	dir := t.TempDir()
+	ws := t.TempDir()
+	cfg := &trust.Config{Default: trust.LevelAuto, Providers: map[string]trust.ProviderConfig{}}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "preferences.md"), []byte("- global existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "preferences.md"), []byte("- workspace override\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUXLY_PROVIDER", "claude")
+	t.Setenv("AUXLY_SUPERSEDE", "off")
+
+	s := NewServer(dir)
+	s.store.WorkspaceRoot = ws
+
+	res := s.toolWriteScoped("preferences.md", "+- global added\n", "test", "claude", "global")
+	if res.IsError {
+		t.Fatalf("toolWriteScoped error: %s", resultText(res))
+	}
+
+	globalData, _ := os.ReadFile(filepath.Join(dir, "preferences.md"))
+	got := string(globalData)
+	if !strings.Contains(got, "- global existing") || !strings.Contains(got, "- global added") {
+		t.Fatalf("global file lost existing lines: %q", got)
+	}
+	if strings.Contains(got, "workspace override") {
+		t.Fatalf("workspace override leaked into global file: %q", got)
 	}
 }

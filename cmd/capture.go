@@ -327,11 +327,12 @@ func storeCaptureFacts(memPath string, facts []memory.CaptureFact, provider stri
 		if holdReason == "" {
 			if !isSingleAddLineDiff(diff) {
 				holdReason = "held: unexpected diff shape"
-			} else if aerr := mgr.Approve(name); aerr == nil {
-				saved++
+			} else if aerr := mgr.ApproveThen(name, func(appliedDiff string) {
 				if lerr == nil {
-					logger.Log("capture", provider, "write", file, diff, "auto-captured (trusted provider)", trust.LevelAuto)
+					logger.Log("capture", provider, "write", file, appliedDiff, "auto-captured (trusted provider)", trust.LevelAuto)
 				}
+			}); aerr == nil {
+				saved++
 				continue
 			} else {
 				holdReason = "held: apply conflict"

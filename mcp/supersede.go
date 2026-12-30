@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/memory"
+	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/pending"
 )
 
 // supersedeThreshold is the cosine floor above which an existing fact in the
@@ -111,24 +112,18 @@ func (s *Server) maybeSupersede(file, diff string) string {
 // bullets and only ONE of them is being superseded. Returns "" when nothing
 // overlaps meaningfully (the chunk matched on theme, not on fact).
 func closestLine(chunk, fact string) string {
-	fw := wordSet(fact)
+	fw := pending.WordSet(fact)
 	best, bestScore := "", 0.0
 	for _, l := range strings.Split(chunk, "\n") {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		lw := wordSet(t)
+		lw := pending.WordSet(t)
 		if len(lw) == 0 {
 			continue
 		}
-		inter := 0
-		for w := range lw {
-			if fw[w] {
-				inter++
-			}
-		}
-		score := 2 * float64(inter) / float64(len(lw)+len(fw))
+		score := pending.WordDice(lw, fw)
 		if score > bestScore {
 			best, bestScore = t, score
 		}
@@ -137,15 +132,4 @@ func closestLine(chunk, fact string) string {
 		return ""
 	}
 	return best
-}
-
-func wordSet(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, w := range strings.Fields(strings.ToLower(s)) {
-		w = strings.Trim(w, ".,;:!?()[]\"'`-•*")
-		if len(w) > 1 {
-			out[w] = true
-		}
-	}
-	return out
 }

@@ -5,6 +5,22 @@ All notable changes to Auxly Memory CLI are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-30
+
+### Fixed
+
+- **Two agents can no longer overwrite each other's edits.** Reading a note, changing it and saving it now happen
+  under one vault lock, so simultaneous edits are never lost.
+- **Clashing edits wait for you, also from trusted (`auto`) agents.** When an agent changes a fact that another agent
+  changed after it last read the note, the second edit is held in `.pending/` with both versions. Choose with
+  `auxly approve <name> --keep first|second|both`, or on the Approvals tab, which shows them side by side.
+- An unknown trust level in `trust.yaml` now means `require_approval`, and `auxly doctor` points it out.
+- Approving an edit keeps the note's file permissions (a private `0600` note used to become `0644`).
+- Pending names can no longer point outside `.pending/`.
+- `Home` and `End` scroll long pages in the TUI.
+- Statusline: no duplicate Auxly lines when the wrapped command already shows them, no blank line while usage
+  refreshes, a 10-minute pause after a failed usage refresh, and no update notice inside a statusline.
+
 ## [1.6.1] - 2026-10-30
 
 ### Fixed

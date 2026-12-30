@@ -195,15 +195,31 @@ func doctorReport(memPath string, probeLinks bool) string {
 	// 6. Trust levels
 	if cfg, terr := trust.Load(memPath); terr != nil {
 		line("✗", fmt.Sprintf("trust config unreadable: %v", terr), "check "+filepath.Join(memPath, "trust.yaml"))
-	} else if len(cfg.Providers) == 0 {
-		line("✓", fmt.Sprintf("trust: default %q for all agents", cfg.Default), "")
 	} else {
-		parts := make([]string, 0, len(cfg.Providers))
-		for p, pc := range cfg.Providers {
-			parts = append(parts, p+"="+pc.TrustLevel)
+		if len(cfg.Providers) == 0 {
+			line("✓", fmt.Sprintf("trust: default %q for all agents", cfg.Default), "")
+		} else {
+			parts := make([]string, 0, len(cfg.Providers))
+			for p, pc := range cfg.Providers {
+				parts = append(parts, p+"="+pc.TrustLevel)
+			}
+			sort.Strings(parts) // map order is random — keep the report deterministic
+			line("✓", fmt.Sprintf("trust: default %q · %s", cfg.Default, strings.Join(parts, " · ")), "")
 		}
-		sort.Strings(parts) // map order is random — keep the report deterministic
-		line("✓", fmt.Sprintf("trust: default %q · %s", cfg.Default, strings.Join(parts, " · ")), "")
+		if _, ok := trust.ValidLevel(cfg.Default); !ok {
+			line("⚠", fmt.Sprintf("trust: default level %q is missing or invalid — treated as require_approval (valid: auto, require_approval, read_only)", cfg.Default), "")
+		}
+		provNames := make([]string, 0, len(cfg.Providers))
+		for p := range cfg.Providers {
+			provNames = append(provNames, p)
+		}
+		sort.Strings(provNames)
+		for _, p := range provNames {
+			raw := cfg.Providers[p].TrustLevel
+			if _, ok := trust.ValidLevel(raw); !ok {
+				line("⚠", fmt.Sprintf("trust: provider %q level %q is missing or invalid — treated as require_approval (valid: auto, require_approval, read_only)", p, raw), "")
+			}
+		}
 	}
 
 	// 6b. Trust tuning suggestions — SUGGESTIONS ONLY, never applied here or

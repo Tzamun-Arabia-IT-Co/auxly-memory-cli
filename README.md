@@ -388,6 +388,19 @@ auxly trust set copilot read_only      # let Copilot read but not write
 
 Pending writes show up as reviewable diffs in the dashboard's **Approvals** tab — approve or reject with a keystroke.
 
+### Stale-edit conflicts
+
+Even for `auto`-trusted agents, if a second agent edits the same fact after reading an older version of a file, Auxly does not overwrite the newer edit. Instead it holds the second edit in `.pending/` with both versions recorded and tells the agent to re-read before making other changes. Review both versions and choose what to keep with:
+
+```bash
+auxly approve <pending_name>               # shows both versions
+auxly approve <pending_name> --keep first  # keep what is in the note now (drops the whole waiting edit)
+auxly approve <pending_name> --keep second # replace with the waiting edit
+auxly approve <pending_name> --keep both   # keep both versions
+```
+
+Bulk approve flags (`--all`, `--agent`, `--file`) always skip conflicts. Edits to unrelated facts in the same file continue to save directly.
+
 ---
 
 ## Skills (slash commands)

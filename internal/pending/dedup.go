@@ -1,6 +1,9 @@
 package pending
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // linesEquivalent decides whether an incoming addition duplicates an existing
 // memory line. Exact trimmed equality was too fragile — "John's married." vs
@@ -99,4 +102,32 @@ func trigrams(s string) map[string]bool {
 		out[string(r[i:i+3])] = true
 	}
 	return out
+}
+
+// WordSet splits s into lowercased, punctuation-trimmed words of at least two
+// runes. Shared by stale-edit conflict detection and MCP supersede matching.
+func WordSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(strings.ToLower(s)) {
+		w = strings.Trim(w, ".,;:!?()[]\"'`-•*")
+		if utf8.RuneCountInString(w) > 1 {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// WordDice returns the Dice coefficient between two word sets:
+// 2·|A∩B| / (|A|+|B|). Returns 0 when either set is empty.
+func WordDice(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for w := range a {
+		if b[w] {
+			inter++
+		}
+	}
+	return 2 * float64(inter) / float64(len(a)+len(b))
 }

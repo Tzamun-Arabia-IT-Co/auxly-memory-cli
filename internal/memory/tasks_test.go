@@ -1,7 +1,9 @@
 package memory
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -188,6 +190,52 @@ func TestTaxonomy_InboxTasksOperational(t *testing.T) {
 	for _, f := range OrderedFiles() {
 		if f == "inbox.md" || f == "tasks.md" {
 			t.Errorf("operational file %s must not be in OrderedFiles()", f)
+		}
+	}
+}
+
+func TestStore_AddTask_ConcurrentTwoStores(t *testing.T) {
+	dir := t.TempDir()
+	s1 := &Store{Root: dir}
+	s2 := &Store{Root: dir}
+
+	const perStore = 20
+	var wg sync.WaitGroup
+	for _, pair := range []struct {
+		store *Store
+		by    string
+	}{{s1, "s1"}, {s2, "s2"}} {
+		for i := 0; i < perStore; i++ {
+			wg.Add(1)
+			text := fmt.Sprintf("task %s-%02d", pair.by, i)
+			st, by := pair.store, pair.by
+			go func() {
+				defer wg.Done()
+				if _, err := st.AddTask(text, by, testNow); err != nil {
+					t.Errorf("AddTask(%s): %v", text, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	tasks, err := s1.ListTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 2*perStore {
+		t.Fatalf("lost tasks: got %d, want %d", len(tasks), 2*perStore)
+	}
+	seen := make(map[string]bool, len(tasks))
+	for _, tk := range tasks {
+		seen[tk.Text] = true
+	}
+	for _, by := range []string{"s1", "s2"} {
+		for i := 0; i < perStore; i++ {
+			want := fmt.Sprintf("task %s-%02d", by, i)
+			if !seen[want] {
+				t.Fatalf("missing task %q", want)
+			}
 		}
 	}
 }

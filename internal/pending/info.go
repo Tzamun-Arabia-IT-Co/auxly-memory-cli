@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/audit"
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/memory"
 )
 
@@ -18,24 +19,53 @@ type Info struct {
 	Created   time.Time
 	Additions int
 	Deletions int
+	Conflict  bool
+	Diff      string
+}
+
+// LogDecision best-effort records a human approve/reject queue decision in the
+// audit log. Approved decisions include info.Diff so WritesAfter sees the
+// applied edit; rejected decisions keep an empty diff. The raw agent id
+// (capture:/organize- prefix intact, "unknown" only when truly unattributed)
+// is logged as both agentID and provider with trust level "pending".
+func LogDecision(logger *audit.Logger, info Info, action, reason string) {
+	if logger == nil {
+		return
+	}
+	agent := info.Agent
+	if agent == "" {
+		agent = "unknown"
+	}
+	diff := ""
+	if action == "pending_approve" {
+		diff = info.Diff
+	}
+	logger.Log(agent, agent, action, info.Target, diff, reason, "pending")
 }
 
 // Info parses one pending entry's frontmatter + a ±line summary of its diff.
 func (m *Manager) Info(pendingName string) (Info, error) {
-	data, err := os.ReadFile(filepath.Join(m.pendingDir, pendingName))
+	pendingPath, err := m.pendingPath(pendingName)
+	if err != nil {
+		return Info{}, err
+	}
+	data, err := os.ReadFile(pendingPath)
 	if err != nil {
 		return Info{}, err
 	}
 	content := string(data)
+	body := extractContent(content)
 	info := Info{
-		Name:   pendingName,
-		Target: extractTarget(content),
-		Agent:  extractField(content, "agent"),
+		Name:     pendingName,
+		Target:   extractTarget(content),
+		Agent:    extractField(content, "agent"),
+		Conflict: extractField(content, "conflict_first") != "",
+		Diff:     strings.TrimLeft(body, "\r\n"),
 	}
 	if ts, terr := time.Parse(time.RFC3339, extractField(content, "created")); terr == nil {
 		info.Created = ts
 	}
-	for _, l := range strings.Split(extractContent(content), "\n") {
+	for _, l := range strings.Split(body, "\n") {
 		switch {
 		case strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "---"):
 		case strings.HasPrefix(l, "+"):

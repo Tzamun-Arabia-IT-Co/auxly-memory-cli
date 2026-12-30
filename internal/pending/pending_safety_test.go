@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -294,5 +295,106 @@ func TestApproveRefusesPoisonedNonMemoryTargetAndLeavesPending(t *testing.T) {
 	}
 	if _, err := os.Stat(pendingPath); err != nil {
 		t.Fatalf("pending file must remain in place when Approve refuses invalid target: %v", err)
+	}
+}
+
+func TestPendingMethodsRejectTraversalNames(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "notes.md")
+	if err := os.WriteFile(outside, []byte("- keep me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(root)
+
+	badNames := []string{
+		"../notes.md",
+		"a/b",
+		`a\b`,
+		outside,
+		"..",
+		".",
+		"",
+		"a\x00b",
+	}
+
+	for _, name := range badNames {
+		if _, err := m.Conflict(name); err == nil {
+			t.Errorf("Conflict(%q) accepted invalid pending name", name)
+		}
+		if err := m.Resolve(name, KeepFirst); err == nil {
+			t.Errorf("Resolve(%q) accepted invalid pending name", name)
+		}
+		if err := m.Approve(name); err == nil {
+			t.Errorf("Approve(%q) accepted invalid pending name", name)
+		}
+		if err := m.Reject(name); err == nil {
+			t.Errorf("Reject(%q) accepted invalid pending name", name)
+		}
+		if _, err := m.ViewDiff(name); err == nil {
+			t.Errorf("ViewDiff(%q) accepted invalid pending name", name)
+		}
+		if _, err := m.Info(name); err == nil {
+			t.Errorf("Info(%q) accepted invalid pending name", name)
+		}
+	}
+
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "- keep me\n" {
+		t.Fatalf("file outside .pending was affected: data=%q err=%v", data, err)
+	}
+}
+
+func TestApproveAndResolvePreserve0600Permissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes not enforced on Windows")
+	}
+
+	cases := []struct {
+		name  string
+		apply func(m *Manager, pendingName string) error
+	}{
+		{"approve", func(m *Manager, pendingName string) error {
+			return m.Approve(pendingName)
+		}},
+		{"keep_second", func(m *Manager, pendingName string) error {
+			return m.Resolve(pendingName, KeepSecond)
+		}},
+		{"keep_both", func(m *Manager, pendingName string) error {
+			return m.Resolve(pendingName, KeepBoth)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "private.md")
+			if err := os.WriteFile(target, []byte("- Deploy day is Monday\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m := NewManager(root)
+			var pname string
+			var err error
+			if tc.name == "approve" {
+				pname, err = m.WriteFrom("private.md", "+ - Deploy day is Thursday\n", "claude")
+			} else {
+				pname, err = m.WriteConflict("private.md", "+ - Deploy day is Thursday\n", "claude", Conflict{
+					First:      []string{"- Deploy day is Monday"},
+					Second:     []string{"- Deploy day is Thursday"},
+					FirstAgent: "codex",
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.apply(m, pname); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			fi, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0o600 {
+				t.Fatalf("%s changed file mode to %04o, want 0600", tc.name, fi.Mode().Perm())
+			}
+		})
 	}
 }

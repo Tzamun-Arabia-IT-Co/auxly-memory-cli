@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -217,6 +218,119 @@ func (s *Store) WriteScoped(filename string, content string, scope string) error
 	defer unlock()
 
 	return s.writeScopedNoLock(filename, content, scope)
+}
+
+// ErrReadFailed marks an Update failure caused by reading the existing file
+// (for example, an encrypted file whose key is unreachable).
+var ErrReadFailed = errors.New("cannot read")
+
+// Update runs a read-modify-write on filename under a single vault lock so
+// concurrent writers cannot overwrite each other's edits. scope matches
+// WriteScoped: "global" reads and writes the global root (ignoring any
+// workspace override); "workspace" (with WorkspaceRoot set) reads and writes
+// the workspace file, starting from the global file's text when the workspace
+// file does not exist yet.
+func (s *Store) Update(filename, scope string, fn func(current string) (string, error)) error {
+	return s.UpdateThen(filename, scope, fn, nil)
+}
+
+// UpdateThen is Update with an optional callback invoked after a successful
+// save while the vault lock is still held.
+func (s *Store) UpdateThen(filename, scope string, fn func(current string) (string, error), saved func()) error {
+	// MAJOR 7: resolve/cache the vault identity/recipient BEFORE the lock —
+	// see Store.PrewarmCrypto's doc comment for why this must never happen
+	// while holding LockVault.
+	s.PrewarmCrypto()
+
+	unlock, err := LockVault(s.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	isWorkspace := scope == "workspace" && s.WorkspaceRoot != ""
+	var writePath string
+	if isWorkspace {
+		writePath, err = safepath.ResolveSafe(s.WorkspaceRoot, filename)
+	} else {
+		writePath, err = s.resolvePath(filename)
+	}
+	if err != nil {
+		return err
+	}
+
+	var (
+		readData  []byte
+		encrypted bool
+		rerr      error
+	)
+	if isWorkspace {
+		// Workspace copies are never encrypted (v1 limit — see cryptio.go).
+		readData, rerr = os.ReadFile(writePath)
+		if errors.Is(rerr, os.ErrNotExist) {
+			globalPath, gerr := s.resolvePath(filename)
+			if gerr != nil {
+				return gerr
+			}
+			readData, _, rerr = s.readVaultFile(globalPath)
+		}
+	} else {
+		readData, encrypted, rerr = s.readVaultFile(writePath)
+	}
+
+	var current string
+	if rerr != nil {
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("%w %s: %w", ErrReadFailed, filename, rerr)
+		}
+		encrypted = false
+	} else {
+		current = string(readData)
+	}
+
+	next, err := fn(current)
+	if err != nil {
+		return err
+	}
+	if next == current {
+		if saved != nil {
+			saved()
+		}
+		return nil
+	}
+
+	if isWorkspace {
+		if err := os.MkdirAll(s.WorkspaceRoot, 0755); err != nil {
+			return fmt.Errorf("cannot create workspace memory directory: %w", err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(writePath), 0755); err != nil {
+		return fmt.Errorf("cannot create directory: %w", err)
+	}
+
+	perm := FileWritePerm(writePath, filename, isWorkspace)
+	if err := s.writeVaultFile(writePath, []byte(next), perm, !isWorkspace && encrypted); err != nil {
+		return err
+	}
+	if saved != nil {
+		saved()
+	}
+	return nil
+}
+
+// FileWritePerm returns the file permissions to use when writing filename at
+// path: an existing file keeps its current mode; inbox.md and TasksFile default
+// to 0600 when created (outside workspace scope); other new files default to
+// 0644.
+func FileWritePerm(path, filename string, isWorkspace bool) os.FileMode {
+	if info, err := os.Stat(path); err == nil {
+		return info.Mode().Perm()
+	}
+	clean := filepath.Clean(filename)
+	if !isWorkspace && (clean == TasksFile || clean == "inbox.md") {
+		return 0o600
+	}
+	return 0o644
 }
 
 // ensureUnifiedFresh recompiles unified_memory.md iff any source file is newer

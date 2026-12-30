@@ -13,6 +13,7 @@ import (
 	"github.com/Tzamun-Arabia-IT-Co/auxly-memory-cli/internal/pending"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	runewidth "github.com/mattn/go-runewidth"
 )
 
 // diffModel is the Approvals tab: a flat pending queue + cursor + one status
@@ -26,6 +27,13 @@ type diffModel struct {
 	cursor  int
 	viewing string
 	status  string // last approve/reject/batch outcome (e.g. a conflict) shown under the list
+	width   int
+
+	// Conflict comparison state (loaded off the UI thread via loadConflictCmd).
+	conflictName string
+	conflictInfo pending.Info
+	conflict     *pending.Conflict
+	resolving    bool
 
 	// Batch-approve confirmation ('A' by agent, 'F' by file) — same y/n gate
 	// shape as the Memory tab's confirmDelete. batchLabel is the agent id or
@@ -52,6 +60,17 @@ func newDiffModel(mgr *pending.Manager, logger *audit.Logger) diffModel {
 	return diffModel{mgr: mgr, logger: logger}
 }
 
+func (m diffModel) capturesInput() bool {
+	return m.conflict != nil
+}
+
+func (m diffModel) effectiveWidth() int {
+	if m.width > 0 {
+		return m.width
+	}
+	return 80
+}
+
 // logPendingDecision best-effort logs a human approve/reject decision so
 // TUI-driven approvals accumulate the same trust evidence as the CLI
 // (Sprint 16's ApprovalStats reads exactly these pending_approve/pending_reject
@@ -61,14 +80,7 @@ func newDiffModel(mgr *pending.Manager, logger *audit.Logger) diffModel {
 // fixed human-readable reason, and "pending" as the trust level (a queue
 // decision, not a trust level itself).
 func logPendingDecision(logger *audit.Logger, info pending.Info, action, reason string) {
-	if logger == nil {
-		return
-	}
-	agent := info.Agent
-	if agent == "" {
-		agent = "unknown"
-	}
-	logger.Log(agent, agent, action, info.Target, "", reason, "pending")
+	pending.LogDecision(logger, info, action, reason)
 }
 
 func (m diffModel) Refresh() tea.Cmd {
@@ -96,12 +108,14 @@ func batchApproveCmd(mgr *pending.Manager, logger *audit.Logger, names []string)
 		applied, conflicted, failed := 0, 0, 0
 		for _, name := range names {
 			info, infoErr := mgr.Info(name)
-			switch err := mgr.Approve(name); {
-			case err == nil:
-				applied++
+			switch err := mgr.ApproveThen(name, func(appliedDiff string) {
 				if infoErr == nil {
+					info.Diff = appliedDiff
 					logPendingDecision(logger, info, "pending_approve", "human approved")
 				}
+			}); {
+			case err == nil:
+				applied++
 			case errors.Is(err, pending.ErrConflict):
 				conflicted++
 			default:
@@ -117,6 +131,8 @@ func batchApproveCmd(mgr *pending.Manager, logger *audit.Logger, names []string)
 
 func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
 	case diffRefreshMsg:
 		m.files = msg.files
 		m.infos = msg.infos
@@ -127,6 +143,10 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 		if m.cursor < 0 {
 			m.cursor = 0
 		}
+	case diffConflictLoadedMsg:
+		return m.handleConflictLoaded(msg)
+	case diffResolveMsg:
+		return m.handleConflictResolve(msg)
 	case diffBatchMsg:
 		// Three counters that always reconcile against the batch size — no error
 		// class is silently dropped. Zero parts are omitted so the common case
@@ -160,6 +180,11 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 			return m, nil
 		}
 
+		// Conflict comparison owns 1/2/3/esc until resolved or dismissed.
+		if m.conflict != nil {
+			return m.handleConflictKey(msg.String())
+		}
+
 		switch msg.String() {
 		case "j", "down":
 			if m.cursor < len(m.files)-1 {
@@ -173,22 +198,44 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 			m.status = ""
 		case "enter":
 			if m.cursor < len(m.files) {
-				content, _ := m.mgr.ViewDiff(m.files[m.cursor].Name)
+				name := m.files[m.cursor].Name
+				if m.cursor < len(m.infos) && m.infos[m.cursor].Conflict {
+					return m, loadConflictCmd(m.mgr, name, m.infos[m.cursor])
+				}
+				content, _ := m.mgr.ViewDiff(name)
 				m.viewing = content
 			}
 		case "a":
 			if m.cursor < len(m.files) {
 				name := m.files[m.cursor].Name
+				var info pending.Info
+				if m.cursor < len(m.infos) {
+					info = m.infos[m.cursor]
+				}
+				if info.Conflict {
+					return m, loadConflictCmd(m.mgr, name, info)
+				}
+				if m.cursor < len(m.infos) && info.Diff == "" {
+					if loaded, ierr := m.mgr.Info(name); ierr == nil {
+						info = loaded
+					}
+				}
 				// Conflicts (target edited since the pending was created) must be
-				// visible, not silently swallowed — the item stays queued.
-				if err := m.mgr.Approve(name); err != nil {
+				// visible, not silently swallowed — open comparison, never save.
+				haveInfo := m.cursor < len(m.infos)
+				if err := m.mgr.ApproveThen(name, func(appliedDiff string) {
+					if haveInfo {
+						info.Diff = appliedDiff
+						logPendingDecision(m.logger, info, "pending_approve", "human approved")
+					}
+				}); err != nil {
+					if errors.Is(err, pending.ErrConflict) {
+						return m, loadConflictCmd(m.mgr, name, info)
+					}
 					m.status = err.Error()
 					return m, m.Refresh()
 				}
 				m.status = ""
-				if m.cursor < len(m.infos) {
-					logPendingDecision(m.logger, m.infos[m.cursor], "pending_approve", "human approved")
-				}
 				root := m.mgr.MemoryRoot()
 				backupCmd := func() tea.Msg {
 					git.MaybeAutoBackup(root)
@@ -245,6 +292,10 @@ func (m diffModel) Update(msg tea.Msg) (diffModel, tea.Cmd) {
 }
 
 func (m diffModel) View() string {
+	if m.conflict != nil {
+		return m.renderConflictView()
+	}
+
 	title := StyleTitle.Render("📋 Approval Queue")
 
 	if m.viewing != "" {
@@ -263,6 +314,7 @@ func (m diffModel) View() string {
 	}
 
 	ttl := pending.PendingTTL()
+	rowW := m.effectiveWidth()
 	var content string
 	for i, f := range m.files {
 		cursor := "  "
@@ -270,12 +322,38 @@ func (m diffModel) View() string {
 			cursor = lipgloss.NewStyle().Foreground(ColorPrimary).Render("▸ ")
 		}
 
-		badge := ""
+		var badges []string
 		if i < len(m.infos) {
-			badge = ttlBadge(m.infos[i].Created, ttl)
+			if b := ttlBadge(m.infos[i].Created, ttl); b != "" {
+				badges = append(badges, b)
+			}
+			if m.infos[i].Conflict {
+				badges = append(badges, StyleBadgeWarning.Render("conflict"))
+			}
 		}
+		badge := strings.Join(badges, " ")
 
-		line := fmt.Sprintf("%s%-40s %-16s %s", cursor, f.Name, f.ModTime.Format("2006-01-02 15:04"), badge)
+		nameW := 40
+		fixed := 2 + 1 + 16 // cursor + space + timestamp
+		if badgeW := visibleWidth(badge); badgeW > 0 {
+			fixed += 1 + badgeW
+		}
+		if avail := rowW - fixed; avail < nameW {
+			nameW = avail
+		}
+		if nameW < 8 {
+			nameW = 8
+		}
+		name := f.Name
+		if visibleWidth(name) > nameW {
+			name = runewidth.Truncate(name, nameW, "…")
+		}
+		name = padLine(name, nameW)
+
+		line := fmt.Sprintf("%s%s %s", cursor, name, f.ModTime.Format("2006-01-02 15:04"))
+		if badge != "" {
+			line += " " + badge
+		}
 		if i == m.cursor {
 			line = StyleSelectedRow.Render(line)
 		}

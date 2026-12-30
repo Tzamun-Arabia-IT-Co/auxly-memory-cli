@@ -135,6 +135,46 @@ func runWrite(cmd *cobra.Command, args []string) error {
 		unlock()
 		return fmt.Errorf("read %s: %w", writeFile, rerr)
 	}
+
+	// No session cursor on the CLI: check rule (a) against writes to this file
+	// in the last 24 hours by a different agent id.
+	if writes, werr := logger.WritesAfter(writeFile, 0, 200); werr == nil && len(writes) > 0 {
+		cutoff := time.Now().UTC().Add(-24 * time.Hour)
+		var newer []audit.Entry
+		for _, e := range writes {
+			if e.AgentID == writeAgent {
+				continue
+			}
+			ts, terr := time.Parse(time.RFC3339, e.Timestamp)
+			if terr == nil && ts.After(cutoff) {
+				newer = append(newer, e)
+			}
+		}
+		if conflict := pending.DetectStaleReplaceOnly(existing, writeDiff, newer); conflict != nil {
+			unlock()
+			conflict.SecondAgent = writeAgent
+			mgr := pending.NewManager(memPath)
+			pendingName, qerr := mgr.WriteConflict(writeFile, writeDiff, writeProvider, *conflict)
+			if qerr != nil {
+				return fmt.Errorf("failed to queue conflict: %w", qerr)
+			}
+			logger.Log(writeAgent, writeProvider, "write", writeFile, writeDiff, writeReason, trust.LevelRequireApproval)
+			firstAgent := conflict.FirstAgent
+			if firstAgent == "" {
+				firstAgent = "another agent"
+			}
+			fmt.Printf("⚠ Not saved: %s changed the same fact in %s after you last read it.\n", firstAgent, writeFile)
+			if len(conflict.First) > 0 {
+				fmt.Println("Current version:")
+				for _, l := range conflict.First {
+					fmt.Printf("  %s\n", l)
+				}
+			}
+			fmt.Printf("Both versions are waiting for the user: auxly approve %s. Do not send this edit again; read %s again before other changes to it.\n", pendingName, writeFile)
+			return nil
+		}
+	}
+
 	content := pending.ApplyDiff(existing, writeDiff)
 
 	// Update "Last Updated" field
@@ -144,10 +184,9 @@ func runWrite(cmd *cobra.Command, args []string) error {
 		unlock()
 		return fmt.Errorf("failed to write file: %w", err)
 	}
-	unlock()
-
-	// Log audit entry
+	// Log BEFORE releasing the lock so the next writer sees this edit.
 	logger.Log(writeAgent, writeProvider, "write", writeFile, writeDiff, writeReason, level)
+	unlock()
 
 	// Auto-commit / auto-backup if configured
 	gitCfg, _ := git.LoadConfig(memPath)

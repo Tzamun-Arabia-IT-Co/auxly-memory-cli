@@ -159,6 +159,31 @@ func TestDiffApproveAndRejectLogPendingAuditRows(t *testing.T) {
 	if stats.ByAction["pending_reject"] != 1 {
 		t.Errorf("pending_reject rows = %d, want 1 (ByAction=%v)", stats.ByAction["pending_reject"], stats.ByAction)
 	}
+	tail, _ := logger.Tail(5)
+	for _, e := range tail {
+		if e.Action == "pending_approve" && e.Diff != "- likes tea\n" {
+			t.Errorf("pending_approve diff = %q, want %q", e.Diff, "- likes tea\n")
+		}
+		if e.Action == "pending_reject" && e.Diff != "" {
+			t.Errorf("pending_reject diff = %q, want empty", e.Diff)
+		}
+	}
+
+	batchName, err := mgr.WriteFrom("identity.md", "+ - batch fact\n", "claude-code")
+	if err != nil {
+		t.Fatalf("WriteFrom (batch target): %v", err)
+	}
+	batchApproveCmd(mgr, logger, []string{batchName})()
+	tail, _ = logger.Tail(5)
+	foundBatch := false
+	for _, e := range tail {
+		if e.Action == "pending_approve" && e.Diff == "+ - batch fact\n" {
+			foundBatch = true
+		}
+	}
+	if !foundBatch {
+		t.Errorf("expected batch pending_approve with diff, got: %+v", tail)
+	}
 }
 
 // TestBatchApproveCountsFailedForConcurrentRemoval is finding 2's regression:

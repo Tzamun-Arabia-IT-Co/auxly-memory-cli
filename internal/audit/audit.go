@@ -103,6 +103,9 @@ func NewLogger(memoryRoot string) (*Logger, error) {
 		}
 	}
 
+	// Non-fatal index to keep per-file audit lookups fast on large vaults.
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_audit_file_id ON audit_entries(file, id)")
+
 	return &Logger{logPath: logPath, db: db}, nil
 }
 
@@ -222,6 +225,87 @@ func (l *Logger) TailWrites(n int) ([]Entry, error) {
 		entries = append(entries, e)
 	}
 	return entries, nil
+}
+
+// WritesAfter returns audit entries that changed file whose row id is strictly
+// greater than afterID, newest first: applied writes (action = 'write' with
+// trust_level != 'require_approval') and approved pending edits (action =
+// 'pending_approve'), both requiring a non-empty diff. File names are compared
+// in cleaned slash form so "./a.md", ".\a.md", ".\dir\a.md", and "a.md" match.
+// A nil logger or database returns nil, nil.
+func (l *Logger) WritesAfter(file string, afterID int64, limit int) ([]Entry, error) {
+	if l == nil || l.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	clean := cleanFileName(file)
+	if clean == "" || clean == "." {
+		return nil, nil
+	}
+
+	bs := strings.ReplaceAll(clean, "/", `\`)
+	cands := []string{clean, "./" + clean, `.\` + bs}
+	if bs != clean {
+		cands = append(cands, bs)
+	}
+	if raw := strings.TrimSpace(file); raw != "" {
+		dup := false
+		for _, c := range cands {
+			if c == raw {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cands = append(cands, raw)
+		}
+	}
+
+	placeholders := make([]string, len(cands))
+	args := make([]interface{}, 0, len(cands)+2)
+	for i, c := range cands {
+		placeholders[i] = "?"
+		args = append(args, c)
+	}
+	args = append(args, afterID, limit)
+
+	query := fmt.Sprintf(`
+		SELECT timestamp, agent_id, provider, action, file, diff, reason, trust_level, request_id,
+		       COALESCE(signature, ''), COALESCE(source, ''), COALESCE(remote_ip, ''), COALESCE(remote_os, ''), COALESCE(remote_host, '')
+		FROM audit_entries
+		WHERE file IN (%s)
+		  AND ((action = 'write' AND trust_level != 'require_approval') OR action = 'pending_approve')
+		  AND COALESCE(diff, '') != ''
+		  AND id > ?
+		ORDER BY id DESC
+		LIMIT ?`, strings.Join(placeholders, ","))
+
+	rows, err := l.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.Timestamp, &e.AgentID, &e.Provider, &e.Action, &e.File, &e.Diff, &e.Reason, &e.TrustLevel, &e.RequestID, &e.Signature, &e.Source, &e.RemoteIP, &e.RemoteOS, &e.RemoteHost); err != nil {
+			continue
+		}
+		if cleanFileName(e.File) == clean {
+			entries = append(entries, e)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func cleanFileName(f string) string {
+	return filepath.ToSlash(filepath.Clean(strings.ReplaceAll(strings.TrimSpace(f), "\\", "/")))
 }
 
 func (l *Logger) tailWritesFileFallback(n int) ([]Entry, error) {

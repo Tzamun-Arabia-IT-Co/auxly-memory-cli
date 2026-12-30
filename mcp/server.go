@@ -107,7 +107,15 @@ type Server struct {
 	// up on the next server launch, which is every agent restart.
 	staleLink string
 	mu        sync.Mutex
+
+	// Per-session audit cursor state for stale-edit detection.
+	seenMu      sync.Mutex
+	defaultSeen int64
+	fileSeen    map[string]int64
+	ownReqIDs   map[string]bool
 }
+
+var errStaleConflict = errors.New("stale edit conflict")
 
 // NewServer creates a new MCP server.
 func NewServer(memoryPath string) *Server {
@@ -123,6 +131,13 @@ func NewServer(memoryPath string) *Server {
 		pendingMgr: pendingMgr,
 		outWriter:  os.Stdout,
 		sourceMeta: meta,
+		fileSeen:   make(map[string]int64),
+		ownReqIDs:  make(map[string]bool),
+	}
+	if logger != nil {
+		if id, err := logger.LatestEventID(); err == nil {
+			s.defaultSeen = id
+		}
 	}
 	// Default embedder factory: a real local-first embed client. Tests override
 	// s.newEmbedder with a deterministic offline stub.
@@ -706,9 +721,114 @@ func (s *Server) logActivity(provider, action, file string) {
 		provider = "claude"
 	}
 	agentID := fmt.Sprintf("%s-mcp", provider)
-	if s.logger != nil {
-		s.logger.LogWithSource(agentID, provider, action, file, "", "Activity log", "auto", s.sourceMeta)
+	s.logAudit(agentID, provider, action, file, "", "Activity log", "auto")
+}
+
+func (s *Server) logAudit(agentID, provider, action, file, diff, reason, trustLevel string) {
+	if s.logger == nil {
+		return
 	}
+	entry, err := s.logger.LogWithSource(agentID, provider, action, file, diff, reason, trustLevel, s.sourceMeta)
+	if err != nil || entry == nil || entry.RequestID == "" {
+		return
+	}
+	s.seenMu.Lock()
+	if s.ownReqIDs == nil {
+		s.ownReqIDs = make(map[string]bool)
+	}
+	s.ownReqIDs[entry.RequestID] = true
+	s.seenMu.Unlock()
+}
+
+func cleanFile(file string) string {
+	return filepath.ToSlash(filepath.Clean(strings.ReplaceAll(strings.TrimSpace(file), "\\", "/")))
+}
+
+func (s *Server) setSeen(file string, id int64) {
+	clean := cleanFile(file)
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	if strings.EqualFold(filepath.Base(clean), "unified_memory.md") {
+		if id > s.defaultSeen {
+			s.defaultSeen = id
+		}
+		return
+	}
+	if s.fileSeen == nil {
+		s.fileSeen = make(map[string]int64)
+	}
+	s.fileSeen[clean] = id
+}
+
+func (s *Server) seenMark(file string) int64 {
+	clean := cleanFile(file)
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	mark := s.defaultSeen
+	if fm, ok := s.fileSeen[clean]; ok && fm > mark {
+		mark = fm
+	}
+	return mark
+}
+
+func (s *Server) newerOtherWrites(file string) []audit.Entry {
+	if s.logger == nil {
+		return nil
+	}
+	after := s.seenMark(file)
+	entries, err := s.logger.WritesAfter(file, after, 200)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	var out []audit.Entry
+	for _, e := range entries {
+		if e.RequestID != "" && s.ownReqIDs[e.RequestID] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func diffDeletions(diff string) []string {
+	var out []string
+	for _, dl := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(dl, "---") || strings.HasPrefix(dl, "+++") || strings.HasPrefix(dl, "@@") {
+			continue
+		}
+		if strings.HasPrefix(dl, "-") {
+			if t := strings.TrimSpace(strings.TrimPrefix(dl, "-")); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// inventedDeletionsPresent reports whether every "-" line introduced by
+// maybeSupersede (absent from origDiff) still exists in current.
+func inventedDeletionsPresent(current, origDiff, rewrittenDiff string) bool {
+	origDel := make(map[string]bool)
+	for _, d := range diffDeletions(origDiff) {
+		origDel[d] = true
+	}
+	currentLines := make(map[string]bool)
+	for _, l := range strings.Split(current, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			currentLines[t] = true
+		}
+	}
+	for _, d := range diffDeletions(rewrittenDiff) {
+		if origDel[d] {
+			continue
+		}
+		if !currentLines[d] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) toolList() toolResult {
@@ -735,9 +855,20 @@ func (s *Server) toolRead(file string) toolResult {
 	if !s.canRead(file) {
 		return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("🔒 '%s' is not shared with this remote connection.", file)}}, IsError: true}
 	}
+	var preReadID int64
+	var havePreRead bool
+	if s.logger != nil {
+		if id, err := s.logger.LatestEventID(); err == nil {
+			preReadID = id
+			havePreRead = true
+		}
+	}
 	content, err := s.store.View(file)
 	if err != nil {
 		return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error: %v", err)}}, IsError: true}
+	}
+	if havePreRead {
+		s.setSeen(file, preReadID)
 	}
 	s.recordExplicitReadRecall(file, content)
 	return toolResult{Content: []toolContent{{Type: "text", Text: content}}}
@@ -823,41 +954,83 @@ func (s *Server) toolWriteScoped(file, diff, reason, provider, scope string) too
 	// target file becomes a REPLACE (dated, with a "was:" trace) instead of a
 	// second bullet. Runs BEFORE trust routing so require_approval agents
 	// review the replacement, and auto trust audits it.
-	diff = s.maybeSupersede(file, diff)
+	origDiff := diff
+	diff = s.maybeSupersede(file, origDiff)
 
 	if level == trust.LevelRequireApproval {
 		pendingName, err := s.pendingMgr.WriteFrom(file, diff, provider)
 		if err != nil {
 			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error: %v", err)}}, IsError: true}
 		}
-		if s.logger != nil {
-			s.logger.LogWithSource(agentID, provider, "write", file, diff, reason, level, s.sourceMeta)
-		}
+		s.logAudit(agentID, provider, "write", file, diff, reason, level)
 		return toolResult{Content: []toolContent{{Type: "text", Text: s.withSyncFooter(fmt.Sprintf("⏳ Change queued for approval: .pending/%s\nHuman must run 'auxly approve %s' to apply.", pendingName, pendingName))}}}
 	}
 
-	// Auto trust: write directly
-	var existing string
-	if data, verr := s.store.View(file); verr != nil {
-		if !errors.Is(verr, os.ErrNotExist) {
+	isWorkspace := scope == "workspace" && s.store.WorkspaceRoot != ""
+
+	// Auto trust: write directly under one vault lock so concurrent agents
+	// cannot silently drop each other's edits, and hold stale edits in .pending/.
+	// Workspace writes skip the stale check because the approval queue always
+	// applies to the global vault.
+	var conflict *pending.Conflict
+	effectiveDiff := diff
+	err = s.store.UpdateThen(file, scope, func(existing string) (string, error) {
+		if !isWorkspace {
+			newer := s.newerOtherWrites(file)
+			if c := pending.DetectStale(existing, origDiff, newer); c != nil {
+				conflict = c
+				return "", errStaleConflict
+			}
+			if diff != origDiff {
+				if c := pending.DetectSupersedeConflict(origDiff, diff, newer); c != nil {
+					conflict = c
+					return "", errStaleConflict
+				}
+			}
+		}
+		effectiveDiff = diff
+		if diff != origDiff && !inventedDeletionsPresent(existing, origDiff, diff) {
+			effectiveDiff = origDiff
+		}
+		return pending.ApplyDiff(existing, effectiveDiff), nil
+	}, func() {
+		// Record the write BEFORE releasing the vault lock so the next writer
+		// always sees this edit in the audit log.
+		s.logAudit(agentID, provider, "write", file, effectiveDiff, reason, level)
+	})
+	if errors.Is(err, errStaleConflict) {
+		conflict.SecondAgent = agentID
+		pendingName, qerr := s.pendingMgr.WriteConflict(file, origDiff, provider, *conflict)
+		if qerr != nil {
+			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error: %v", qerr)}}, IsError: true}
+		}
+		s.logAudit(agentID, provider, "write", file, origDiff, reason, trust.LevelRequireApproval)
+		firstAgent := conflict.FirstAgent
+		if firstAgent == "" {
+			firstAgent = "another agent"
+		}
+		var msg strings.Builder
+		fmt.Fprintf(&msg, "⚠ Not saved: %s changed the same fact in %s after you last read it.", firstAgent, file)
+		if s.canRead(file) && len(conflict.First) > 0 {
+			msg.WriteString("\nCurrent version:")
+			for _, l := range conflict.First {
+				fmt.Fprintf(&msg, "\n  %s", l)
+			}
+		}
+		fmt.Fprintf(&msg, "\nBoth versions are waiting for the user: auxly approve %s. Do not send this edit again; read %s again before other changes to it.", pendingName, file)
+		return toolResult{Content: []toolContent{{Type: "text", Text: s.withSyncFooter(msg.String())}}}
+	}
+	if err != nil {
+		if errors.Is(err, memory.ErrReadFailed) {
 			// Fail closed: a non-NotExist error (e.g. an encrypted file whose
 			// key is unreachable) must NEVER be treated as an empty file —
-			// that would let ApplyDiff+WriteScoped re-encrypt the file with
-			// ONLY this new diff, silently wiping every prior fact.
-			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("❌ Cannot read %s: %v — run `auxly encrypt status`", file, verr)}}, IsError: true}
+			// that would let ApplyDiff+write re-encrypt the file with ONLY
+			// this new diff, silently wiping every prior fact.
+			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("❌ Cannot read %s: %v — run `auxly encrypt status`", file, err)}}, IsError: true}
 		}
-	} else {
-		existing = data
-	}
-	content := pending.ApplyDiff(existing, diff)
-
-	if err := s.store.WriteScoped(file, content, scope); err != nil {
 		return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error writing: %v", err)}}, IsError: true}
 	}
 
-	if s.logger != nil {
-		s.logger.LogWithSource(agentID, provider, "write", file, diff, reason, level, s.sourceMeta)
-	}
 	git.MaybeAutoBackup(s.memoryPath)
 
 	msgText := fmt.Sprintf("✅ Synced → %s.", file)
@@ -1017,7 +1190,11 @@ func (s *Server) toolPendingList() toolResult {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("⏳ %d pending approval(s):\n\n", len(files)))
 	for _, f := range files {
-		sb.WriteString(fmt.Sprintf("• %s (modified %s)\n", f.Name, f.ModTime.Format("2006-01-02 15:04")))
+		mark := ""
+		if info, err := s.pendingMgr.Info(f.Name); err == nil && info.Conflict {
+			mark = " (conflict)"
+		}
+		sb.WriteString(fmt.Sprintf("• %s%s (modified %s)\n", f.Name, mark, f.ModTime.Format("2006-01-02 15:04")))
 	}
 	sb.WriteString("\nHuman must run 'auxly approve <file>' to apply.")
 	return toolResult{Content: []toolContent{{Type: "text", Text: sb.String()}}}
@@ -1089,9 +1266,7 @@ func (s *Server) toolTaskAdd(text string) toolResult {
 	if err != nil {
 		return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error: %v", err)}}, IsError: true}
 	}
-	if s.logger != nil {
-		s.logger.LogWithSource(fmt.Sprintf("%s-mcp", provider), provider, "task_add", memory.TasksFile, t.Text, "task", "auto", s.sourceMeta)
-	}
+	s.logAudit(fmt.Sprintf("%s-mcp", provider), provider, "task_add", memory.TasksFile, t.Text, "task", "auto")
 	git.MaybeAutoBackup(s.memoryPath)
 	return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("✅ Added task: %s", t.Text)}}}
 }
@@ -1110,9 +1285,7 @@ func (s *Server) toolTaskDone(match string) toolResult {
 	if err != nil {
 		return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error: %v", err)}}, IsError: true}
 	}
-	if s.logger != nil {
-		s.logger.LogWithSource(fmt.Sprintf("%s-mcp", provider), provider, "task_done", memory.TasksFile, t.Text, "task", "auto", s.sourceMeta)
-	}
+	s.logAudit(fmt.Sprintf("%s-mcp", provider), provider, "task_done", memory.TasksFile, t.Text, "task", "auto")
 	git.MaybeAutoBackup(s.memoryPath)
 	return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("✅ Completed: %s", t.Text)}}}
 }
@@ -1510,39 +1683,33 @@ func (s *Server) toolSkillForget(query string) toolResult {
 		if !s.canWrite(file) {
 			continue
 		}
-		content, err := s.store.View(file)
-		if err != nil {
+		var removedLines []string
+		err := s.store.Update(file, "global", func(content string) (string, error) {
+			removedLines = nil
+			lines := strings.Split(content, "\n")
+			var remainingLines []string
+			for _, line := range lines {
+				if strings.Contains(strings.ToLower(line), strings.ToLower(query)) {
+					removedLines = append(removedLines, line)
+				} else {
+					remainingLines = append(remainingLines, line)
+				}
+			}
+			if len(removedLines) == 0 {
+				return content, nil
+			}
+			return strings.Join(remainingLines, "\n"), nil
+		})
+		if err != nil || len(removedLines) == 0 {
 			continue
 		}
 
-		lines := strings.Split(content, "\n")
-		var remainingLines []string
-		var removedLines []string
-
-		for _, line := range lines {
-			if strings.Contains(strings.ToLower(line), strings.ToLower(query)) {
-				removedLines = append(removedLines, line)
-				deletedCount++
-			} else {
-				remainingLines = append(remainingLines, line)
-			}
+		deletedCount += len(removedLines)
+		sb.WriteString(fmt.Sprintf("### 📄 %s\n", file))
+		for _, rl := range removedLines {
+			sb.WriteString(fmt.Sprintf("- 🗑️ ~~%s~~\n", strings.TrimSpace(rl)))
 		}
-
-		if len(removedLines) > 0 {
-			newContent := strings.Join(remainingLines, "\n")
-			// Save using mutex
-			s.mu.Lock()
-			err = s.store.Write(file, newContent)
-			s.mu.Unlock()
-
-			if err == nil {
-				sb.WriteString(fmt.Sprintf("### 📄 %s\n", file))
-				for _, rl := range removedLines {
-					sb.WriteString(fmt.Sprintf("- 🗑️ ~~%s~~\n", strings.TrimSpace(rl)))
-				}
-				sb.WriteString("\n")
-			}
-		}
+		sb.WriteString("\n")
 	}
 
 	if deletedCount == 0 {
@@ -1595,9 +1762,20 @@ func (s *Server) toolSkillLearn(folder, topic string) toolResult {
 			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("🔒 '%s' is not shared with this remote connection.", fileName)}}, IsError: true}
 		}
 
+		var preReadID int64
+		var havePreRead bool
+		if s.logger != nil {
+			if id, err := s.logger.LatestEventID(); err == nil {
+				preReadID = id
+				havePreRead = true
+			}
+		}
 		content, err := s.store.View(fileName)
 		if err != nil {
 			return toolResult{Content: []toolContent{{Type: "text", Text: fmt.Sprintf("Error reading %s: %v", fileName, err)}}, IsError: true}
+		}
+		if havePreRead {
+			s.setSeen(fileName, preReadID)
 		}
 
 		var sb strings.Builder
@@ -1651,8 +1829,19 @@ func (s *Server) toolSkillLearn(folder, topic string) toolResult {
 		if !s.canRead(f.Name) {
 			continue // §10: remote learn never absorbs unshared files
 		}
+		var preReadID int64
+		var havePreRead bool
+		if s.logger != nil {
+			if id, err := s.logger.LatestEventID(); err == nil {
+				preReadID = id
+				havePreRead = true
+			}
+		}
 		content, err := s.store.View(f.Name)
 		if err == nil && len(strings.TrimSpace(content)) > 0 {
+			if havePreRead {
+				s.setSeen(f.Name, preReadID)
+			}
 			readAny = true
 			sb.WriteString(fmt.Sprintf("### 📄 %s\n\n", f.Name))
 			sb.WriteString(content)
