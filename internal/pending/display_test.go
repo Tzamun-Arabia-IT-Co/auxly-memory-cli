@@ -25,6 +25,11 @@ func TestDisplayText(t *testing.T) {
 		{name: "valid replacement rune unchanged", in: "a\ufffdb", want: "a\ufffdb"},
 		{name: "arabic unchanged", in: "مرحبا بالعالم", want: "مرحبا بالعالم"},
 		{name: "emoji zwj lrm rlm unchanged", in: "👨‍💻\u200e\u200f", want: "👨‍💻\u200e\u200f"},
+		{name: "tag characters", in: "ok\U000e0068\U000e0069", want: `ok\U000e0068\U000e0069`},
+		{name: "zero width, bom, soft hyphen", in: "a\u200bb\ufeffc\u00add\u2060e", want: `a\u200bb\ufeffc\u00add\u2060e`},
+		{name: "line separators and fillers", in: "a\u2028b\u2029c\u3164d", want: `a\u2028b\u2029c\u3164d`},
+		{name: "variation selectors", in: "a\ufe01b\U000e0101", want: `a\ufe01b\U000e0101`},
+		{name: "emoji style and arabic signs unchanged", in: "⚠\ufe0f ⚠\ufe0e می\u200cخواهم \u06dd \u0600 \u061c", want: "⚠\ufe0f ⚠\ufe0e می\u200cخواهم \u06dd \u0600 \u061c"},
 		{name: "bidi isolates and embeddings", in: "\u2067a\u2069\u202bb\u202c", want: `\u2067a\u2069\u202bb\u202c`},
 		{name: "tab and newline unchanged", in: "col1\tcol2\nline2", want: "col1\tcol2\nline2"},
 	}

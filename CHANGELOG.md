@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unknown trust level in `trust.yaml` now means `require_approval`, and `auxly doctor` points it out.
 - Approving an edit keeps the note's file permissions (a private `0600` note used to become `0644`).
 - Pending names can no longer point outside `.pending/`.
-- Control characters in a waiting edit are shown as visible codes (`\x1b`), so an edit cannot hide or rewrite lines
-  while you decide what to approve.
+- Control and invisible characters in a waiting edit are shown as visible codes (`\x1b`, `\u200b`), so an edit cannot
+  hide text or rewrite lines while you decide what to approve.
 - A project (`workspace`) copy of an encrypted note is refused. It used to be saved unencrypted in the project folder.
 - `Home` and `End` scroll long pages in the TUI.
 - Statusline: no duplicate Auxly lines when the wrapped command already shows them, no blank line while usage

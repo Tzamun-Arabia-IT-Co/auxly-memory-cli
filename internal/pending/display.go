@@ -3,78 +3,57 @@ package pending
 import (
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// DisplayText returns s with terminal control characters and bidi controls
-// rendered as visible escapes so untrusted agent text cannot hide or rewrite
-// lines during review. Text without such characters is returned unchanged.
+// DisplayText returns s with terminal control characters, bidi controls and
+// invisible characters rendered as visible escapes, so untrusted agent text
+// cannot hide or rewrite anything during review. Other text is unchanged.
 //
-// Escaped: C0 (U+0000–U+001F) except \n and \t, DEL (U+007F), C1
-// (U+0080–U+009F), bidirectional embeddings, overrides and isolates
-// (U+202A–U+202E, U+2066–U+2069), and invalid UTF-8 bytes. A trailing \r before \n (Windows line endings) is dropped.
+// Escaped: C0 except \n and \t, DEL, C1, everything hiddenRune reports, and
+// invalid UTF-8 bytes. A \r before \n (Windows line endings) is dropped.
 func DisplayText(s string) string {
 	var b strings.Builder
-	wrote := false
-
+	b.Grow(len(s))
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			if !wrote {
-				b.Grow(len(s) + 8)
-				b.WriteString(s[:i])
-				wrote = true
-			}
+		switch {
+		case r == utf8.RuneError && size == 1:
 			fmt.Fprintf(&b, `\x%02x`, s[i])
-			i++
-			continue
-		}
-
-		if r == '\r' {
-			if !wrote {
-				b.Grow(len(s) + 8)
-				b.WriteString(s[:i])
-				wrote = true
+		case r == '\r':
+			if !strings.HasPrefix(s[i+size:], "\n") {
+				b.WriteString(`\r`)
 			}
-			if i+1 < len(s) && s[i+1] == '\n' {
-				i += size
-				continue
-			}
-			b.WriteString(`\r`)
-			i += size
-			continue
-		}
-
-		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
-			if !wrote {
-				b.Grow(len(s) + 8)
-				b.WriteString(s[:i])
-				wrote = true
-			}
+		case (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f:
 			fmt.Fprintf(&b, `\x%02x`, r)
-			i += size
-			continue
-		}
-
-		if (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
-			if !wrote {
-				b.Grow(len(s) + 8)
-				b.WriteString(s[:i])
-				wrote = true
-			}
+		case hiddenRune(r) && r > 0xffff:
+			fmt.Fprintf(&b, `\U%08x`, r)
+		case hiddenRune(r):
 			fmt.Fprintf(&b, `\u%04x`, r)
-			i += size
-			continue
-		}
-
-		if wrote {
+		default:
 			b.WriteString(s[i : i+size])
 		}
 		i += size
 	}
-
-	if !wrote {
-		return s
-	}
 	return b.String()
+}
+
+// hiddenRune reports characters a person cannot see but a model still reads,
+// or that reorder the text around them: C1 controls, format characters (bidi
+// controls, zero-width space, BOM, tag characters), line and paragraph
+// separators, blank fillers, and variation selectors other than the two emoji
+// use. Joiners and direction marks that Arabic, Persian and emoji need, and the
+// visible Arabic signs that Unicode files under "format", stay as they are.
+func hiddenRune(r rune) bool {
+	switch {
+	case r == 0x200c, r == 0x200d, r == 0x200e, r == 0x200f, r == 0x061c,
+		r >= 0x0600 && r <= 0x0605, r == 0x06dd, r == 0x0890, r == 0x0891, r == 0x08e2:
+		return false
+	case r >= 0x80 && r <= 0x9f, r == 0x2028, r == 0x2029,
+		r == 0x034f, r == 0x115f, r == 0x1160, r == 0x3164, r == 0xffa0,
+		r >= 0xfe00 && r <= 0xfe0d, r >= 0xe0000 && r <= 0xe0fff:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
 }
